@@ -1428,7 +1428,12 @@ def main():
                 n_ = min(len(y) for y in neu.values())
                 # 20. Nov 2026: wie am 18. Nov (Rise-Up-Hörtest 5b) – ganze Spur auf die Spitze angepasst, KEIN Begrenzer
                 mix = sum(y[:n_, :2] for y in neu.values())
+                # 28. Nov 2026 (probe.mp3, Inhaber): die Spuren sind schon so laut wie im Original (Schlag für Schlag,
+                # Pegel-Selbstprüfung) – nur noch leiser, wenn eine Spitze über 0,98 käme (vorher immer auf 0,98 hoch)
                 faktor = 0.98 / (np.abs(mix).max() + 1e-9)
+                if isinstance(bericht.get("schlag_fuer_schlag"), dict) and bericht["schlag_fuer_schlag"].get("pegel_wie_original") \
+                        and "fehler" not in bericht["schlag_fuer_schlag"]["pegel_wie_original"]:
+                    faktor = min(1.0, faktor)
                 mix = mix * faktor
                 sf.write(out, mix, SR, subtype="PCM_24")
                 # 23. Nov 2026: Einzelspuren mit DEMSELBEN Faktor wie das ganze Schlagzeug und ohne Abschneiden –

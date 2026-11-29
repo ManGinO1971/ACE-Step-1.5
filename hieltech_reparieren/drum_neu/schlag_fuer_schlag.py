@@ -933,6 +933,7 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
     hz = np.array(fb.get('snare_hoch_zeiten') or []) * SR
     ist_hoch = [bool(len(hz)) and np.min(np.abs(hz - s)) < 0.04 * SR for s, _ in sh]
     wahl_s = [None] * len(sh)
+    nachtrag_ = []                      # 28. Nov: zweite Schläge der Doppelschläge (nach der Auswahl einfügen)
     # 26. Nov 2026 (Inhaber, Zion/Money): für den durchgehenden Grundschlag nur echte Einzelschläge (per Gehör bestätigt,
     # sfs/standard_klaenge.json) – oder Rim/Cross-Stick. Was dem Original-Schlag im Klang näher ist, gewinnt.
     try:
@@ -968,7 +969,82 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
                 ber['one_drop']['rim_fehler'] = str(e_)[:200]
         for i, x_ in zip(sel, w_):
             wahl_s[i] = x_
+        if name_ == 'snare_haupt' and (ber.get('one_drop') or {}).get('rim_gewaehlt') and len(sel) >= 8:
+            # 28. Nov 2026 (probe.mp3, Inhaber: „bei 0:10 und 0:24 kein Fill-Snare“): spielt der Grundschlag den Rim,
+            # schlägt der Schlagzeuger bei Fills/Akzenten oft die volle Snare. Im Original klar zu hören: viel mehr
+            # Kessel (150–350 Hz gegen 1–5 kHz, ≥ 10 dB über dem Median), tiefer im Ton und mindestens so laut wie
+            # der Grundschlag. Solche Schläge bekommen eine echte Snare statt des Rims.
+            try:
+                o_ = ost('snare')
+                def _kessel(s_):
+                    w_ = o_[s_:s_ + int(.15 * SR)]
+                    if len(w_) < 256:
+                        return -99.0
+                    F_ = np.abs(np.fft.rfft(w_ * np.hanning(len(w_)))) ** 2; f_ = np.fft.rfftfreq(len(w_), 1 / SR)
+                    return float(10 * np.log10(F_[(f_ > 150) & (f_ < 350)].sum() / (F_[(f_ > 1000) & (f_ < 5000)].sum() + 1e-20) + 1e-20))
+                on_ = librosa.onset.onset_detect(y=o_, sr=SR, hop_length=128, units='samples', backtrack=True, delta=0.07)
+                def _o(s_):
+                    if not len(on_):
+                        return int(s_)
+                    j_ = int(np.argmin(np.abs(on_ - s_))); return int(on_[j_]) if abs(on_[j_] - s_) < 0.03 * SR else int(s_)
+                kz_ = [(i, _kessel(_o(sh[i][0])), _merkmale(o_, _o(sh[i][0]))[1], sh[i][1]) for i in sel]
+                mk_ = float(np.median([k_[1] for k_ in kz_])); mt_ = float(np.median([k_[2] for k_ in kz_]))
+                ml_ = float(np.median([k_[3] for k_ in kz_]))
+                akz = [i for i, kb, tn, lv_ in kz_ if kb >= mk_ + 10 and tn <= 0.75 * mt_ and lv_ >= ml_]
+                if akz and len(akz) <= 0.25 * len(sel):
+                    # 28. Nov 2026 (Inhaber, probe.mp3 0:10): ein schneller Doppelschlag (zweiter Anschlag 40–130 ms nach dem
+                    # ersten, ≥ 6 dB Wiederanstieg) ist beim Reggae-Fill die typische HOHE Snare – beide Schläge spielen
+                    H5 = int(.005 * SR)
+                    def _doppel(s_):
+                        e_ = np.array([np.sqrt(np.mean(o_[s_ + q * H5:s_ + (q + 1) * H5] ** 2)) + 1e-9 for q in range(40)])
+                        e_ = 20 * np.log10(e_); p0 = int(np.argmax(e_[:6])); tief = e_[p0]
+                        for q in range(p0 + 1, len(e_)):
+                            tief = min(tief, e_[q])
+                            if q * H5 >= .04 * SR and e_[q] >= tief + 6 and e_[q] >= e_[p0] - 12 and q * H5 <= .13 * SR:
+                                q2 = q + int(np.argmax(e_[q:q + 3]))
+                                return s_ + q2 * H5, float(e_[q2] - e_[p0])
+                        return None
+                    dop = {i: _doppel(_o(sh[i][0])) for i in akz}
+                    einf = [i for i in akz if dop[i] is None]; dpl = [i for i in akz if dop[i] is not None]
+                    b_a = {}
+                    if einf:
+                        w_a = _gruppen_wahl([x_ for x_ in lib_ if x_['kat'].startswith('Snare/')], b_a, 'snare_akzent', 'snare',
+                                            [sh[i] for i in einf], o_, max_gr=1, k_trommel=2, nur=['Snare/'])
+                        for i, x_ in zip(einf, w_a):
+                            if x_ is not None:
+                                wahl_s[i] = x_
+                    zus_ = []
+                    if dpl:
+                        w_d = _gruppen_wahl(LIB, b_a, 'snare_doppel_hoch', 'snare', [sh[i] for i in dpl], o_, max_gr=1,
+                                            k_trommel=2, nur=['Snare/4_Hohe'])
+                        for i, x_ in zip(dpl, w_d):
+                            if x_ is None:
+                                continue
+                            wahl_s[i] = x_
+                            s2_, d2_ = dop[i]
+                            zus_.append((int(sh[i][0]), int(s2_ - _o(sh[i][0])), float(sh[i][1] + d2_), x_))
+                    ber['snare_akzent'] = dict(b_a, einzeln_s=[round(sh[i][0] / SR, 2) for i in einf],
+                                               doppel_s=[[round(sh[i][0] / SR, 2), round(dop[i][0] / SR, 2)] for i in dpl],
+                                               kessel_median_db=round(mk_, 1))
+                    nachtrag_.extend(zus_)
+            except Exception as e_:  # noqa: BLE001
+                ber['snare_akzent'] = dict(fehler=str(e_)[:200])
     spuren['snare'] = setze(sh, wahl_s, orig=ost('snare'), teil='snare')
+    if nachtrag_:
+        # zweiter Schlag im gemessenen Abstand hinter dem (evtl. ausgerichteten) ersten – nicht noch einmal ans Raster
+        gs_ = gespielt.setdefault('snare', [])
+        for s1_, ab_, lv2_, x_ in nachtrag_:
+            if not gs_:
+                break
+            j_ = int(np.argmin([abs(g_[0] - s1_) for g_ in gs_]))
+            if abs(gs_[j_][0] - s1_) > 0.06 * SR:
+                continue
+            q_ = int(gs_[j_][0] + ab_)
+            if 0 <= q_ < n:
+                z_ = x_['x'] * 10 ** (lv2_ / 20); L_ = min(len(z_), n - q_)
+                spuren['snare'][q_:q_ + L_] += z_[:L_]
+                gs_.append((q_, float(lv2_), x_))
+        gs_.sort(key=lambda g_: g_[0])
     # Toms
     th = _schlaege(gm['toms'])
     # 26. Nov 2026 (Plan Stufe 1, Prüf-Sammlung): ein Tom-Schlag zählt nur, wenn BEIDE Trennungen ihn klar hören
@@ -1116,6 +1192,46 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
         ber['timing_selbstpruefung'] = vs_
     except Exception as e_:  # noqa: BLE001
         ber['timing_selbstpruefung'] = dict(fehler=str(e_)[:200])
+    # 28. Nov 2026 (probe.mp3, Inhaber: „Lautstärke wie im Original, auch die Elemente untereinander; Becken nicht zu
+    # laut“): jede Spur wird am Schlag mit ihrer Original-Teilspur verglichen (im eigenen Frequenzband, Becken über den
+    # Ausklang) und um den typischen Unterschied (Median) angeglichen. Die Lautstärke JE SCHLAG (Fills, Akzente) bleibt.
+    try:
+        import scipy.signal as sg_
+        def _band(x_, lo, hi):
+            return sg_.sosfiltfilt(sg_.butter(4, [lo, hi], 'band', fs=SR, output='sos'), x_)
+        bez_ = dict(kick=('kick', 40, 150, .04), snare=('snare', 150, 5000, .04), toms=('toms', 60, 400, .06),
+                    hihat=('hihat', 1000, 16000, .03), becken=('becken', 3000, 14000, .3))
+        pg_ = {}
+        for t_, (o_n, lo_, hi_, w_s) in bez_.items():
+            if t_ not in spuren or not gespielt.get(t_):
+                continue
+            if t_ == 'becken':
+                tb_ = [q_ for q_ in ('crash', 'ride') if os.path.isfile(os.path.join(teile_roh, q_ + '.flac'))]
+                if not tb_:
+                    continue
+                o_ = sum(ost(q_) for q_ in tb_)
+            else:
+                o_ = ost(o_n)
+            ob_, nb_ = _band(o_, lo_, hi_), _band(spuren[t_].mean(1), lo_, hi_)
+            w_ = int(w_s * SR); d_ = []
+            for g_ in gespielt[t_]:
+                q_ = int(g_[0])
+                if 0 <= q_ < n - w_:
+                    a_ = np.sqrt(np.mean(ob_[q_:q_ + w_] ** 2)); b_ = np.sqrt(np.mean(nb_[q_:q_ + w_] ** 2))
+                    if a_ > 1e-6 and b_ > 1e-6:
+                        d_.append(20 * np.log10(a_ / b_))
+            if (len(d_) < 4 and t_ != 'becken') or not d_:
+                continue
+            k_ = float(np.clip(np.median(d_), -12, 6))
+            if t_ == 'hihat':                                # Klangfarbe der Aufnahme weicht oft ab – nur sanft
+                k_ = float(np.clip(k_, -4, 4))
+            pg_[t_] = dict(korrektur_db=round(k_, 1), schlaege=len(d_))
+            if abs(k_) >= 1.0:
+                spuren[t_] = spuren[t_] * np.float32(10 ** (k_ / 20))
+                gespielt[t_] = [(g_[0], float(g_[1]) + k_) + tuple(g_[2:]) for g_ in gespielt[t_]]
+        ber['pegel_wie_original'] = pg_
+    except Exception as e_:  # noqa: BLE001
+        ber['pegel_wie_original'] = dict(fehler=str(e_)[:200])
     ber['_gespielt'] = gespielt          # 23. Nov: genau die gespielten Schläge -> MIDI (wird vor dem Bericht entfernt)
     ber['hihat'] = dict(muster=hh_info, korrektur_db=korr, tempo=round(HP['tempo'], 1), schlaege=len(HP['plan']), stellen_53er_db=HP.get('stellen_53er_db'), raster=HP.get('raster'), tamburin=HP.get('tamburin'), katalog=HP.get('katalog'), zaehlung=HP.get('zaehlung'),
                        hh_53er_luecken_s=HP.get('hh_53er_luecken_s'))
