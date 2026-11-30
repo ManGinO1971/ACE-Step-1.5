@@ -361,6 +361,8 @@ def hihat(d, n, ber, rep_ber):
     H = []
     for k, i in enumerate(on):
         e = min(on[k + 1] if k + 1 < len(on) else n, i + int(0.1 * SR))
+        if e <= i:                      # 30. Nov 2026 (Yard Man Teil 3): Anschlag ganz am Ende / doppelt – ohne Länge
+            continue
         spitze = np.abs(h53[i:e]).max() + 1e-9
         pk = i + int(np.argmax(np.abs(h53[i:min(e, i + int(0.03 * SR))])))     # Zeit = Spitze (wie Kick/Snare)
         H.append((pk / SR, db(h53[i:e]), db(ki[i:e]) > -20 or db(sn[i:e]) > -20,
@@ -491,13 +493,32 @@ def feinschliff(drums, teile, rep, s53_snare=None, s53_hh=None, melde=print):
     rep_ber = json.load(open(f"{PFAD['rep']}/bericht.json"))
     ber = {}
     d = None
+    # 30. Nov 2026 (Yard Man Teil 3, Inhaber: „soll bei jedem Song klappen, auch in Jahren“): jedes Element für sich
+    # geschützt. Scheitert eines (ungewöhnliche Trennung, leere Spur …), bleibt NUR dieses Element bei der Reparatur –
+    # die anderen und danach „Schlag für Schlag“ laufen weiter (vorher fiel das ganze Schlagzeug auf den Grundstand).
+    def sicher(name, fn, *args):
+        try:
+            return fn(*args)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            ber.setdefault("fehler_je_element", {})[name] = str(e)[:200]
+            melde(f"… Feinschliff {name}: übersprungen ({str(e)[:100]}) – Reparatur bleibt für dieses Element")
+            return None
+    def rep_spur(t):
+        return lese(f"{PFAD['rep']}/{t}_neu.flac", n)
     melde("… Feinschliff Snare (Haupt-Snare, hohe Snare, Fills)")
-    sn, info = snare(d, n, ber, rep_ber)
+    r_ = sicher("snare", snare, d, n, ber, rep_ber)
+    sn, info = r_ if r_ is not None else (rep_spur("snare"), {})
     melde("… Feinschliff Kick, Toms, Becken")
-    teile_ = {"kick": kick(d, n, ber, rep_ber), "snare": sn, "toms": toms(d, n, ber, info.get("normal_lufs", -18)),
-              "becken": becken(d, n, ber, info.get("normal_lufs"))}
+    teile_ = {"kick": sicher("kick", kick, d, n, ber, rep_ber), "snare": sn,
+              "toms": sicher("toms", toms, d, n, ber, info.get("normal_lufs", -18)),
+              "becken": sicher("becken", becken, d, n, ber, info.get("normal_lufs"))}
     melde("… Feinschliff Hi-Hat (Muster des Songs)")
-    teile_["hihat"] = hihat(d, n, ber, rep_ber)
+    teile_["hihat"] = sicher("hihat", hihat, d, n, ber, rep_ber)
+    for t in list(teile_):
+        if teile_[t] is None or len(teile_[t]) == 0:
+            teile_[t] = rep_spur(t)
     return {k: v[:n] for k, v in teile_.items()}, ber
 
 

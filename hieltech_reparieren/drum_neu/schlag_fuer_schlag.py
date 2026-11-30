@@ -890,16 +890,22 @@ def _beats_an_kick(beats, kick, fenster=7):
     # Weglaufen geht langsam – mitgezählt werden nur Kicks nah an der bisherigen Lage (≤ 1/10 Beat); Kicks auf anderen
     # Sechzehnteln (Fills) zählen nicht, ihre Lage wird aus den Nachbarn genommen.
     st0 = np.round(ph[:16] * 4) % 4; w0, c0 = np.unique(st0, return_counts=True); s0 = w0[np.argmax(c0)]
-    j0 = int(np.flatnonzero(st0 == s0)[0]); acc = float(ph[j0]); a = np.full(len(ph), np.nan)
-    for j in range(j0, len(ph)):
+    # 30. Nov 2026 (Yard Man Teil 3: Beat-Erkennung läuft in 6 s um einen halben Beat weg, Kicks nur alle 1,5–3 s):
+    # erlaubt ist so viel Änderung, wie in der Zeit seit der letzten mitgezählten Kick möglich ist – 0,05 Beat plus
+    # 0,12 Beat je Sekunde. Ein Fill (Sechzehntel-Sprung in Zehntelsekunden) bleibt draußen, echtes Weglaufen zählt.
+    j0 = int(np.flatnonzero(st0 == s0)[0]); acc = float(ph[j0]); a = np.full(len(ph), np.nan); a[j0] = acc
+    def _erlaubt(dt):
+        return 0.05 + 0.12 * abs(dt) / SR
+    tl = t[j0]
+    for j in range(j0 + 1, len(ph)):
         r_ = (ph[j] - acc + 0.5) % 1 - 0.5
-        if abs(r_) <= 0.1:
-            acc += r_; a[j] = acc
-    acc = float(ph[j0])
+        if abs(r_) <= _erlaubt(t[j] - tl):
+            acc += r_; a[j] = acc; tl = t[j]
+    acc = float(ph[j0]); tl = t[j0]
     for j in range(j0 - 1, -1, -1):
         r_ = (ph[j] - acc + 0.5) % 1 - 0.5
-        if abs(r_) <= 0.1:
-            acc += r_; a[j] = acc
+        if abs(r_) <= _erlaubt(t[j] - tl):
+            acc += r_; a[j] = acc; tl = t[j]
     g_ = np.isfinite(a)
     if g_.sum() < 16:
         return beats, None
@@ -1230,6 +1236,35 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
         if not sel:
             continue
         w_ = _gruppen_wahl(lib_, ber, name_, 'snare', [sh[i] for i in sel], ost('snare'), max_gr=1, k_trommel=1, nur=nur_)
+        # 30. Nov 2026 (Yard Man Teil 3, Inhaber: „Kick + Rim und Rim-Einzelschläge dazwischen, die Snare hat nicht die
+        # richtige Farbe“): Rim auch ohne One Drop, wenn der Grundschlag selbst nach Rim klingt – kaum Kessel
+        # (150–350 Hz gegen 1–5 kHz). Gemessen: Rim-Songs −7…−26 dB, Songs mit voller Snare um 0 dB → Grenze −6 dB.
+        rim_klang_ = False
+        if name_ == 'snare_haupt' and len(sel) >= 8 and not (ber.get('one_drop') or {}).get('one_drop'):
+            try:
+                o_k = ost('snare'); top_ = float(np.percentile([sh[i][1] for i in sel], 90)); kz_k = []
+                for i in sel:
+                    if sh[i][1] > top_ - 12:
+                        w_k = o_k[sh[i][0]:sh[i][0] + int(.15 * SR)]
+                        if len(w_k) >= 256:
+                            F_k = np.abs(np.fft.rfft(w_k * np.hanning(len(w_k)))) ** 2; f_k = np.fft.rfftfreq(len(w_k), 1 / SR)
+                            kz_k.append(10 * np.log10(F_k[(f_k > 150) & (f_k < 350)].sum() / (F_k[(f_k > 1000) & (f_k < 5000)].sum() + 1e-20) + 1e-20))
+                if len(kz_k) >= 8:
+                    mk_k = float(np.median(kz_k))
+                    rim_klang_ = mk_k <= -6.0
+                    od_ = ber.setdefault('one_drop', {}) if isinstance(ber.get('one_drop'), dict) else {}
+                    ber['one_drop'] = od_; od_['grundschlag_kessel_db'] = round(mk_k, 1); od_['rim_nach_klang'] = rim_klang_
+            except Exception as e_:  # noqa: BLE001
+                ber.setdefault('one_drop', {})['rim_klang_fehler'] = str(e_)[:200]
+        if rim_klang_:
+            try:
+                b_tmp = {}
+                w_r = _gruppen_wahl([x_ for x_ in lib_ if x_['kat'].startswith('Rim/')], b_tmp, name_, 'snare',
+                                    [sh[i] for i in sel], ost('snare'), max_gr=1, k_trommel=1, nur=['Rim/'])
+                if any(w_r):
+                    w_ = w_r; ber[name_] = b_tmp[name_]; ber['one_drop']['rim_gewaehlt'] = True
+            except Exception as e_:  # noqa: BLE001
+                ber['one_drop']['rim_fehler'] = str(e_)[:200]
         if name_ == 'snare_haupt' and (ber.get('one_drop') or {}).get('one_drop'):
             # 26. Nov 2026: beim One Drop (Kick + Schlag genau zusammen) ist es meist der Rim (Money, Zion) – Rim gewinnt,
             # wenn er im Klang höchstens 25 % weiter weg ist als die beste Snare
