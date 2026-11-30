@@ -19,6 +19,8 @@ SR = 44100
 # 28. Nov 2026: wie weit die Hi-Hat dem getrennten Original-Schlag folgt (Test-Schalter; getrennte Spitzen wackeln)
 HH_FOLGE_MS = float(os.environ.get('HH_FOLGE_MS', '8'))
 HH_FOLGE_ANTEIL = float(os.environ.get('HH_FOLGE_ANTEIL', '0.5'))
+HH_STELLE_FUELLEN = os.environ.get('HH_STELLE_FUELLEN', '1') == '1'
+HH_STILL_DB = float(os.environ.get('HH_STILL_DB', '9'))
 
 
 def _lade(p):
@@ -373,7 +375,7 @@ def _raster_pruefen(HH, beats, vorsprung=0.10):
     wahl = best if pkt['erkannt'] - pkt[best] >= vorsprung else 'erkannt'
     return np.array(kand[wahl]), dict(punkte=pkt, wahl=wahl)
 
-def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=None, kick=None):
+def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=None, kick=None, beats_fest=None):
     """Muster der Hi-Hat aus dem ganzen Song. Rückgabe dict(muster, plan, tempo) wie im Test (plan2.json).
     25. Nov 2026 (Money Tumble Down): `tamb` = 53er-Tamburin. Die DrumSep-Hi-Hat enthält ein Tamburin mit, dann
     klingelt es auf den schwachen Sechzehnteln lang und das Hörmodell spielte dort halboffene Hi-Hats. Ist ein
@@ -391,6 +393,7 @@ def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=N
     else:
         HH = S53 / (np.abs(S53).max() + 1e-9)                       # Tamburin im Song: nur die saubere 53er-Hi-Hat
     hh_luecken = None
+    unsicher = None
     if TB is not None:
         # 26. Nov 2026 (Zion Callin): das 53er verliert die Hi-Hat abschnittsweise (ab 0:30 −76 dB, sie landet dann im
         # „Tamburin“), DrumSep hört sie durchgehend. Wo die 53er-Hi-Hat fehlt, aber DrumSep klar Hi-Hat hat → DrumSep nehmen.
@@ -401,6 +404,7 @@ def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=N
         pS, pD = np.percentile(eS, 90), np.percentile(eD, 90)
         rS, rD = 20 * np.log10(eS / pS), 20 * np.log10(eD / pD)
         luecke = (rS < rD - 12) & (rD > -20)          # 53er hört dort deutlich weniger Hi-Hat als DrumSep
+        unsicher = luecke                             # 29. Nov: dort ist die DrumSep-Hi-Hat mit Tamburin vermischt
         if luecke.mean() > 0.02:
             wl = np.convolve(luecke.astype(np.float64), np.ones(int(SR * .2)) / int(SR * .2), 'same')
             HH = ((1 - wl) * HH + wl * DSn * (pS / pD)).astype(np.float32)
@@ -413,10 +417,14 @@ def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=N
     tempo, beats = librosa.beat.beat_track(y=song, sr=SR, units='samples', start_bpm=85); beats = np.array(beats)
     env = np.abs(HH)
     raster_info = None
-    if os.environ.get('HH_RASTER', '1') == '1':
+    if beats_fest is not None and len(beats_fest) > 12:
+        beats = np.asarray(beats_fest)                 # 29. Nov: dasselbe Raster wie Kick/Snare (Timing korrigieren)
+        tempo = 60 * SR / float(np.median(np.diff(beats)))
+        raster_info = dict(gemeinsam_mit_kick_snare=True)
+    elif os.environ.get('HH_RASTER', '1') == '1':
         beats, raster_info = _raster_pruefen(HH, beats)
         tempo = 60 * SR / float(np.median(np.diff(beats)))
-    if len(beats) > 12 and os.environ.get('HH_RASTER_GLATT', '1') == '1':
+    if beats_fest is None and len(beats) > 12 and os.environ.get('HH_RASTER_GLATT', '1') == '1':
         beats = _beats_glatt(beats)
     zaehlung = None
     if kick is not None and len(kick) >= 8 and len(beats) > 8:
@@ -432,6 +440,16 @@ def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=N
                 beats = ((beats[:-1] + beats[1:]) // 2).astype(beats.dtype)
                 zaehlung['verschoben'] = True
                 melde('… Hi-Hat: Grundschlag eine Achtel verschoben gezählt – korrigiert (Kick)')
+    kick_anker = None
+    if beats_fest is None and kick is not None and os.environ.get('HH_KICK_ANKER', '1') == '1':
+        beats, kick_anker = _beats_an_kick(beats, kick)
+        if kick_anker and kick_anker['angewendet']:
+            melde(f"… Hi-Hat: Takt lief vom Song weg – an der Kick neu ausgerichtet "
+                  f"({100 * kick_anker['an_der_stelle_vorher']:.0f} % → {100 * kick_anker['an_der_stelle_nachher']:.0f} % Kicks an ihrer Stelle)")
+        if os.environ.get('RASTER_FEIN', '1') == '1':
+            beats, kf_ = _beats_fein(beats, [kick, [s_ for s_, _ in _schlaege(HH, unter=24)]])
+            if kick_anker is not None:
+                kick_anker['fein'] = kf_
 
     def spitze(s):
         a = max(0, s - int(.05 * SR)); w = env[a:s + int(.06 * SR)]; return a + int(np.argmax(w)), 20 * np.log10(w.max() + 1e-9)
@@ -614,7 +632,17 @@ def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=N
     except Exception:  # noqa: BLE001
         pass
     plan = []
-    for i in range(len(R)):
+    hh_schlag = None
+    if os.environ.get('HH_SCHLAG', '1') == '1' and muster:
+        # 29. Nov 2026 (Yard Man Teil 2, Inhaber: „für alle Male, nicht für jeden Song ein neues Skript“): die Hi-Hat wird
+        # wie Kick und Snare SCHLAG FÜR SCHLAG gespielt – jeder Schlag dort, wo er im Original ist, mit dessen Lautstärke.
+        # Das Raster dient nur noch dazu, jedem Schlag seine Stelle (1/e/&/a) und damit Klang und Spielweise zuzuordnen.
+        # Ein Raster, das vom Song wegläuft, oder ein Schlagzeuger, der Schläge weglässt/verschiebt, stört so nicht mehr.
+        try:
+            plan, hh_schlag = _hh_plan_schlag(HH, beats, muster, aktiv, gmax, stoert, unsicher=unsicher, sauber=TB is not None)
+        except Exception as e_:  # noqa: BLE001 – dann wie bisher nach dem Muster
+            plan, hh_schlag = [], dict(fehler=str(e_)[:200])
+    for i in (range(len(R)) if not plan else []):
         if not aktiv[i]:
             continue
         for k in ks:
@@ -625,9 +653,133 @@ def hihat_hoermodell(song, hh53, hhds, per, andere, samples, melde=print, tamb=N
             plan.append(dict(t=int(ziel + HH_FOLGE_ANTEIL * eig), stelle=int(k), pegel=pz + dl))
     return dict(muster={str(k): v for k, v in muster.items()}, plan=plan, tempo=float(np.atleast_1d(tempo)[0]),
                 raster=raster_info, beats=[int(b) for b in beats], stellen_53er_db=[round(float(v), 1) for v in s53],
-                katalog=fig_info, zaehlung=zaehlung, hh_53er_luecken_s=hh_luecken,
+                katalog=fig_info, zaehlung=zaehlung, kick_anker=kick_anker, schlag_fuer_schlag=hh_schlag, hh_53er_luecken_s=hh_luecken,
                 tamburin=None if TB is None else dict(stellen_tamburin_minus_hihat_db=[round(float(v), 1) for v in tb_db],
                                                       als_tamburin_weggelassen=tamb_stellen))
+
+
+def _hh_plan_schlag(HH, beats, muster, aktiv, gmax, stoert, min_db=-30.0, unsicher=None, sauber=False):
+    """Hi-Hat-Spielplan Schlag für Schlag aus dem Original (29. Nov 2026).
+    Jeder Anschlag der Original-Hi-Hat (steiler Anstieg, höchstens 30 dB unter den lauten Schlägen) wird ein Schlag.
+    Schwache Anschläge genau auf Kick/Snare sind Übersprechen. Stelle im Beat → Klang/Spielweise aus dem Muster; Lautstärke
+    = Lautstärke der Stelle ± 3 dB eigene Abweichung. Lücken füllt das Muster nur, wo die Trennung die Hi-Hat verloren hat
+    (Beat im Original ganz still, beide Nachbar-Beats gespielt)."""
+    import treffer as TR
+    env = np.abs(HH)
+    pk, _ = TR.spitzen(HH, 'hihat', klar_db=min_db)
+    # 29. Nov 2026: spitzen() liefert den Beginn des Anschlags; gespielt wird aber die SPITZE der Aufnahme auf die Stelle
+    # gelegt – also auch hier die Spitze des Originals nehmen (sonst kam die Hi-Hat 20–30 ms zu früh, Yard Man Teil 2)
+    w_s = int(.03 * SR)
+    pk = np.array([int(p_ + np.argmax(env[p_:p_ + w_s])) for p_ in pk if p_ + 1 < len(env)], int)
+    def pegel(p):
+        a = max(0, p - int(.005 * SR)); return 20 * np.log10(env[a:p + int(.005 * SR)].max() + 1e-9)
+    b = np.asarray(beats, float); ks = sorted(int(k) for k in muster)
+    roh = []
+    for p in pk:
+        i = int(np.searchsorted(b, p)) - 1
+        if i < 0 or i >= len(b) - 1:
+            continue
+        q = b[i + 1] - b[i]; k = int(np.round((p - b[i]) / q * 4)) % 4
+        roh.append((int(p), i + (1 if np.round((p - b[i]) / q * 4) == 4 else 0), k, pegel(p) - gmax))
+    if not roh:
+        return [], dict(schlaege=0)
+    med = float(np.median([r[3] for r in roh]))
+    plan = []; ueber = 0; stabil = 0
+    # 29. Nov 2026 (Yard Man Teil 2, Inhaber: „Timing noch ein bisschen durcheinander“): wo die saubere 53er-Hi-Hat fehlt
+    # und nur die DrumSep-Hi-Hat da ist, ist sie mit dem Tamburin vermischt – deren Anschläge sind dort oft Tamburin.
+    # Solche Beats werden nicht Schlag für Schlag gespielt, sondern nach dem Muster des Songs (auf dem Raster an der Kick).
+    unsicher_beat = set()
+    if unsicher is not None:
+        for i in range(len(b) - 1):
+            w_ = unsicher[int(b[i]):int(b[i + 1])]
+            if len(w_) and w_.mean() > 0.5:
+                unsicher_beat.add(i)
+    for p, i, k, l in roh:
+        if i in unsicher_beat:
+            continue
+        # Übersprechen: schwacher Anschlag genau auf Kick/Snare. Ist die Quelle die saubere 53er-Hi-Hat (Tamburin im Song),
+        # spricht dort kaum etwas über – dann erst ab 12 dB unter dem Üblichen (sonst fehlen echte Hi-Hats auf der Kick)
+        if stoert(p) and l < med - (12 if sauber else 6):
+            ueber += 1; continue
+        kk = k if k in ks else min(ks, key=lambda k_: abs(muster[k_]['pegel'] - l))
+        m = muster[kk]; pz = m['pegel_je_zaehlzeit'].get(i % 4, m['pegel'])
+        # 29. Nov 2026 (Yard Man Teil 2, Inhaber: „0:21–0:33 stimmt, der Rest ist nicht stabil“): ein Schlag, der zum Muster
+        # des Songs passt (höchstens 35 ms von seiner Stelle), kommt auf die Stelle des Musters – mit dem Gefühl des
+        # Schlagzeugers je Stelle (timing_ms) und nur der halben eigenen Abweichung (max. ±8 ms), leise/laut nur ±1,5 dB.
+        # Die getrennte Hi-Hat wackelt in sich (Trennung), der Schlagzeuger nicht. Was nicht ins Muster passt (Fills,
+        # verschobene oder zusätzliche Schläge), bleibt genau dort, wo er im Original ist.
+        ziel = b[i] + (b[i + 1] - b[i]) * k / 4 + m['timing_ms'] / 1000 * SR if k in ks else None
+        if ziel is not None and abs(p - ziel) <= 0.035 * SR:
+            eig = float(np.clip(p - ziel, -HH_FOLGE_MS / 1000 * SR, HH_FOLGE_MS / 1000 * SR))
+            plan.append(dict(t=int(ziel + HH_FOLGE_ANTEIL * eig), stelle=kk, pegel=pz + float(np.clip(l - pz, -1.5, 1.5)), roh=l))
+            stabil += 1
+        else:
+            plan.append(dict(t=p, stelle=kk, pegel=pz + float(np.clip(l - pz, -3, 3)), roh=l))
+    # 29. Nov 2026 (Rise Up 0:07–0:19, Inhaber: „ein Schlag immer dazwischen, wäre dann doppelt“): kommt ein zweiter
+    # Anschlag weniger als eine halbe Sechzehntel nach dem vorigen und ist nicht klar lauter (< 3 dB), ist es kein neuer
+    # Schlag, sondern dieselbe Hi-Hat – meist der Fuß, der die halb offene Hi-Hat schließt („tschick“). Das spielt die
+    # halb offene Aufnahme schon selbst; der zweite Anschlag fällt weg.
+    sech = float(np.median(np.diff(b))) / 4
+    plan.sort(key=lambda p_: p_['t']); doppelt = 0; rein = []
+    for p_ in plan:
+        if rein and p_['t'] - rein[-1]['t'] < 0.5 * sech:
+            if p_['roh'] >= rein[-1]['roh'] + 3:
+                rein[-1] = p_
+            doppelt += 1
+            continue
+        rein.append(p_)
+    plan = rein
+    # Lücken der Trennung: Beat im Original still, Nachbarn gespielt → Muster
+    je_beat = {}
+    for p in plan:
+        i = int(np.searchsorted(b, p['t'])) - 1; je_beat[i] = je_beat.get(i, 0) + 1
+    gefuellt = 0; nach_muster = 0
+    for i in range(1, len(b) - 2):
+        if i in unsicher_beat and aktiv[i]:
+            for k in ks:
+                m = muster[k]
+                plan.append(dict(t=int(b[i] + (b[i + 1] - b[i]) * k / 4 + m['timing_ms'] / 1000 * SR), stelle=k,
+                                 pegel=m['pegel_je_zaehlzeit'].get(i % 4, m['pegel'])))
+                nach_muster += 1
+            continue
+        if HH_STELLE_FUELLEN and je_beat.get(i, 0) and aktiv[i]:
+            # 29. Nov 2026 abends (Money, Inhaber: „gegen die letzten guten nachprüfen“ – Hi-Hat hatte 133 Schläge weniger
+            # als der freigegebene Stand): leise Stellen des Musters gehen in der Trennung oft unter (Congas, Tamburin,
+            # Becken darüber) – kein eigener Anschlag zu finden, aber die Hi-Hat klingt dort. Eine fehlende Stelle kommt
+            # aus dem Muster, solange das Original dort NICHT still ist (Hülle höchstens HH_STILL_DB unter dem, was diese
+            # Stelle sonst hat). Ist es dort wirklich still, hat der Schlagzeuger die Stelle ausgelassen – bleibt leer.
+            da_ = [p_['t'] for p_ in plan if b[i] - 0.05 * SR <= p_['t'] < b[i + 1]]
+            for k in ks:
+                m = muster[k]; z_ = int(b[i] + (b[i + 1] - b[i]) * k / 4 + m['timing_ms'] / 1000 * SR)
+                if any(abs(z_ - d_) < 0.035 * SR for d_ in da_) or z_ + int(.02 * SR) >= len(env):
+                    continue
+                lokal = 20 * np.log10(env[max(0, z_ - int(.02 * SR)):z_ + int(.02 * SR)].max() + 1e-9) - gmax
+                if lokal >= m['pegel'] - HH_STILL_DB:
+                    plan.append(dict(t=z_, stelle=k, pegel=m['pegel_je_zaehlzeit'].get(i % 4, m['pegel']))); gefuellt += 1
+            continue
+        if 0 < je_beat.get(i, 0) < len(ks) / 2 and aktiv[i] and je_beat.get(i - 1, 0) >= 2 and je_beat.get(i + 1, 0) >= 2:
+            # 29. Nov 2026 (Yard Man 0:50): nur ein Teil des Beats ist in der Trennung zu hören, die Nachbar-Beats sind voll
+            # – die Trennung hat Schläge verloren. Fehlende Stellen (kein Schlag in 35 ms) kommen aus dem Muster.
+            da_ = [p_['t'] for p_ in plan if b[i] - 0.05 * SR <= p_['t'] < b[i + 1]]
+            for k in ks:
+                m = muster[k]; z_ = int(b[i] + (b[i + 1] - b[i]) * k / 4 + m['timing_ms'] / 1000 * SR)
+                if not any(abs(z_ - d_) < 0.035 * SR for d_ in da_):
+                    plan.append(dict(t=z_, stelle=k, pegel=m['pegel_je_zaehlzeit'].get(i % 4, m['pegel']))); gefuellt += 1
+            continue
+        if je_beat.get(i, 0) or not aktiv[i] or je_beat.get(i - 1, 0) < 2 or je_beat.get(i + 1, 0) < 2:
+            continue
+        w = env[int(b[i]):int(b[i + 1])]
+        if len(w) and 20 * np.log10(w.max() + 1e-9) - gmax > -35:
+            continue
+        for k in ks:
+            m = muster[k]
+            plan.append(dict(t=int(b[i] + (b[i + 1] - b[i]) * k / 4 + m['timing_ms'] / 1000 * SR), stelle=k,
+                             pegel=m['pegel_je_zaehlzeit'].get(i % 4, m['pegel'])))
+            gefuellt += 1
+    plan.sort(key=lambda p: p['t'])
+    return plan, dict(schlaege=len(plan), aus_dem_original=len(plan) - gefuellt - nach_muster, uebersprechen_raus=ueber,
+                      doppelt_raus=doppelt, luecken_gefuellt=gefuellt, nach_muster_unsicher=nach_muster,
+                      unsicher_beats=len(unsicher_beat), auf_muster_stelle=stabil)
 
 
 def _hh_spielen(HP, ref_pegel, n, korr=None):
@@ -683,7 +835,7 @@ def _hh_bild(X, beats, AND):
 
 # ------------------------------------------------------------------------------------------------ Hauptschritt
 
-def _an_original(hits, wahl, orig, teil, ber, min_ms=10, max_ms=45):
+def _an_original(hits, wahl, orig, teil, ber, min_ms=10, max_ms=70):   # 29. Nov: 45 → 70 ms (Yard Man 0:40, Rim 60 ms daneben)
     """23. Nov 2026 (freigegeben): jeden Schlag an den Original-Schlag legen. Verglichen wird der Anschlag (50 % der Spitze der
     geglätteten Hülle) von Aufnahme und Original; beim Kick nur der Tiefbass (< 150 Hz), weil dort nur der Kick klingt.
     Verschoben wird nur, wenn der Schlag 10–45 ms daneben liegt (App-Fehler, nicht das Spiel des Schlagzeugers)."""
@@ -714,6 +866,112 @@ def _an_original(hits, wahl, orig, teil, ber, min_ms=10, max_ms=45):
     ber.setdefault('an_original', {})[teil] = dict(geschoben=len(geschoben), von=len(hits),
                                                    median_ms=float(np.median(geschoben)) if geschoben else 0.0)
     return neu
+
+
+def _beats_an_kick(beats, kick, fenster=7):
+    """29. Nov 2026 (Yard Man Dignity Teil 2, Inhaber: „am Anfang passt, danach alles durcheinander versetzt“): die
+    Beat-Erkennung kann langsam vom Song weglaufen (Yard Man: 77,5 statt ~77,3 BPM – die Kick wanderte im Raster von
+    der Achtel über die Sechzehntel auf den Schlag und zurück). Die Kick spielt ihr Muster immer an derselben Stelle im
+    Takt; sie ist der Anker. Je Kick wird gemessen, wo sie im Beat liegt (Bruchteil eines Beats), über die Zeit
+    fortlaufend gezählt, über 7 Kicks geglättet und auf die Lage gebracht, die im Song am häufigsten ist (wie am Anfang)
+    – das Raster läuft dann nicht mehr weg. Nur wenn danach klar mehr Kicks an dieser Stelle liegen (≥ 20 Prozentpunkte
+    und ≥ 60 %); ein Song, der schon stimmt, bleibt unverändert."""
+    b = np.asarray(beats, float); kk = np.array(sorted(kick), float)
+    if len(b) < 16 or len(kk) < 16:
+        return beats, None
+    def lage(bb):
+        q = np.diff(bb); i = np.searchsorted(bb, kk) - 1; ok = (i >= 0) & (i < len(q))
+        return kk[ok], (kk[ok] - bb[i[ok]]) / q[i[ok]]
+    t, ph = lage(b)
+    if len(ph) < 16:
+        return beats, None
+    # fortlaufend gezählt. 29. Nov 2026 abends (Yard Man 0:48,8–0:49,2: Kick-Fill auf drei Sechzehnteln nacheinander):
+    # einfaches Weiterzählen hielt den Fill für ein Weglaufen um einen ganzen Beat und baute eine Lücke ins Raster.
+    # Weglaufen geht langsam – mitgezählt werden nur Kicks nah an der bisherigen Lage (≤ 1/10 Beat); Kicks auf anderen
+    # Sechzehnteln (Fills) zählen nicht, ihre Lage wird aus den Nachbarn genommen.
+    st0 = np.round(ph[:16] * 4) % 4; w0, c0 = np.unique(st0, return_counts=True); s0 = w0[np.argmax(c0)]
+    j0 = int(np.flatnonzero(st0 == s0)[0]); acc = float(ph[j0]); a = np.full(len(ph), np.nan)
+    for j in range(j0, len(ph)):
+        r_ = (ph[j] - acc + 0.5) % 1 - 0.5
+        if abs(r_) <= 0.1:
+            acc += r_; a[j] = acc
+    acc = float(ph[j0])
+    for j in range(j0 - 1, -1, -1):
+        r_ = (ph[j] - acc + 0.5) % 1 - 0.5
+        if abs(r_) <= 0.1:
+            acc += r_; a[j] = acc
+    g_ = np.isfinite(a)
+    if g_.sum() < 16:
+        return beats, None
+    a = np.interp(np.arange(len(a)), np.flatnonzero(g_), a[g_])
+    from scipy.ndimage import median_filter
+    d = median_filter(a, size=fenster, mode='nearest')
+    st = np.round(d * 4) / 4                            # häufigste Lage (in Sechzehnteln) = Ziel
+    w, c = np.unique(st, return_counts=True); ziel = float(w[np.argmax(c)])
+    def treffer(bb):
+        _, p_ = lage(bb); r_ = (p_ - ziel) % 1
+        return float(np.mean(np.minimum(r_, 1 - r_) < 0.1)) if len(p_) else 0.0
+    q = np.diff(b); qb = np.r_[q, q[-1]]
+    c = d - ziel
+    neu = b + np.interp(b, t, c) * qb
+    if np.any(np.diff(neu) <= 0.3 * np.median(q)):
+        return beats, None
+    vor, nach = treffer(b), treffer(neu)
+    info = dict(kick_lage_beat=round(ziel % 1, 2), an_der_stelle_vorher=round(vor, 2), an_der_stelle_nachher=round(nach, 2),
+                verschiebung_beats=[round(float((d - ziel).min()), 2), round(float((d - ziel).max()), 2)], angewendet=False)
+    if nach >= vor + 0.2 and nach >= 0.6:
+        info['angewendet'] = True
+        return np.round(neu).astype(np.asarray(beats).dtype), info
+    return beats, info
+
+
+def _beats_fein(beats, quellen, halb=2):
+    """29. Nov 2026 abends (Inhaber: „Timing/Tempo bei der einen oder anderen Stelle auch kontrollieren“ – Yard Man
+    1:00–1:05: alle Elemente 25 ms zu früh): der Kick-Anker bringt das Raster auf die richtige Sechzehntel, mittelt aber
+    die rohe Lage im Beat – an einzelnen Stellen bleibt ein Rest. Hier zählt je Schlag (Kick, Snare, Hi-Hat aus dem
+    Original) nur sein Abstand zur NÄCHSTEN Sechzehntel. Je Element und Sechzehntel wird zuerst der gleichbleibende
+    Versatz abgezogen (Swing, Gefühl – bleibt wie gespielt). Geschoben wird das Raster nur dort, wo die Schläge ALLER
+    Elemente zusammen über 4 Beats daneben liegen – nie, weil ein einzelnes Element an der Stelle anders spielt
+    (Money 0:51: Kick allein hätte die Hi-Hat 20 ms verschoben). Nur wenn es danach klar näher am Original liegt."""
+    b = np.asarray(beats, float)
+    qs = [np.array(sorted(k), float) for k in quellen if k is not None and len(k) >= 16]
+    if len(b) < 16 or not qs:
+        return beats, None
+    def rest(bb):
+        q = np.diff(bb); T = []; R = []
+        for kk in qs:
+            i = np.searchsorted(bb, kk) - 1; ok = (i >= 0) & (i < len(q))
+            ph = (kk[ok] - bb[i[ok]]) / q[i[ok]] * 4; st = np.round(ph).astype(int) % 4
+            r = (ph - np.round(ph)) * q[i[ok]] / 4
+            for k in range(4):                         # je Element und Sechzehntel: eigenes Gefühl abziehen
+                m = st == k
+                if m.sum() >= 4:
+                    T.append(kk[ok][m]); R.append(r[m] - np.median(r[m]))
+        if not T:
+            return np.zeros(0), np.zeros(0)
+        T = np.concatenate(T); R = np.concatenate(R); o = np.argsort(T)
+        return T[o], R[o]
+    t, r = rest(b)
+    if len(r) < 16:
+        return beats, None
+    q = np.median(np.diff(b)); rm = np.zeros(len(b))
+    for i in range(len(b)):
+        lo, hi = b[max(0, i - halb)], b[min(len(b) - 1, i + halb)]
+        w = r[(t >= lo) & (t < hi)]
+        if len(w) >= 6:
+            rm[i] = np.median(w)
+    rm = rm - np.median(rm)
+    rm = np.clip(rm, -0.1 * q, 0.1 * q)                # höchstens 1/10 Beat – größere Sprünge macht der Anker
+    neu = b + rm
+    if np.any(np.diff(neu) <= 0.5 * q):
+        return beats, None
+    vor = float(np.median(np.abs(r))); _, r2 = rest(neu); nach = float(np.median(np.abs(r2)))
+    info = dict(rest_vorher_ms=round(vor / SR * 1000, 1), rest_nachher_ms=round(nach / SR * 1000, 1),
+                groesste_schiebung_ms=round(float(np.abs(rm).max()) / SR * 1000, 1), angewendet=False)
+    if nach <= vor - 0.0005 * SR:                       # mindestens 0,5 ms näher am Original (alle Elemente)
+        info['angewendet'] = True
+        return np.round(neu).astype(np.asarray(beats).dtype), info
+    return beats, info
 
 
 def _beats_glatt(beats, halb=4):
@@ -814,7 +1072,7 @@ def _kick_grundmuster(kh, kick_orig, congas, song, ber, anteil=0.35, laut_db=-6.
         return kh
 
 
-def _wackeln_reparieren(hits, beats, teil, ber, grenze_ms=15, min_je_stelle=4):
+def _wackeln_reparieren(hits, beats, teil, ber, grenze_ms=6, min_je_stelle=4, rest=0.3, rest_max_ms=4):
     """23. Nov 2026 (freigegeben, Checkbox „Timing korrigieren“): nur Wackeln reparieren, Gefühl behalten.
     Raster = Viertel des Songs (nach Tempo-Prüfung) in 4 Stellen (1, e, &, a). Je Stelle der eigene typische Versatz
     dieses Elements (Median = das Gefühl, z. B. e immer +30 ms). Ein Schlag, der mehr als 15 ms von diesem Gefühl
@@ -826,10 +1084,18 @@ def _wackeln_reparieren(hits, beats, teil, ber, grenze_ms=15, min_je_stelle=4):
     q = beats[i_ + 1] - beats[i_]; ph = (st - beats[i_]) / q * 4; k = np.round(ph).astype(int)
     rast = beats[i_] + q * k / 4; ab = (st - rast) / SR * 1000; pos = k % 4
     gef = {p: float(np.median(ab[ok & (pos == p)])) for p in range(4) if (ok & (pos == p)).sum() >= min_je_stelle}
+    # 29. Nov 2026 (Yard Man 0:40, Rim 60 ms daneben): ein einzelner Schlag auf einer Stelle, die dieses Element sonst nicht
+    # spielt, hat kein eigenes Gefühl – er kommt dann aufs Raster (Gefühl 0) statt unkorrigiert zu bleiben
+    eigen = set(gef)
+    for p in range(4):
+        gef.setdefault(p, 0.0)
     neu = []; n_ = 0
     for j, (s_, l_) in enumerate(hits):
-        if ok[j] and pos[j] in gef and abs(ab[j] - gef[pos[j]]) > grenze_ms and abs(ph[j] - k[j]) < 0.4:
-            neu.append([int(rast[j] + gef[pos[j]] / 1000 * SR), l_]); n_ += 1
+        # ohne eigenes Gefühl nur, wenn der Schlag klar zu dieser Sechzehntel gehört (keine Triolen in Fills verbiegen)
+        if ok[j] and abs(ab[j] - gef[pos[j]]) > grenze_ms and abs(ph[j] - k[j]) < (0.4 if pos[j] in eigen else 0.25):
+            # 29. Nov 2026: straffer – ab 6 ms Abweichung auf Raster + Gefühl, ein Rest von 30 % (max. ±4 ms) bleibt lebendig
+            r_ = float(np.clip(rest * (ab[j] - gef[pos[j]]), -rest_max_ms, rest_max_ms))
+            neu.append([int(rast[j] + (gef[pos[j]] + r_) / 1000 * SR), l_]); n_ += 1
         else:
             neu.append([s_, l_])
     ber.setdefault('timing_wackeln', {})[teil] = dict(repariert=n_, von=len(hits), gefuehl_ms={str(p): round(v, 1) for p, v in gef.items()})
@@ -889,14 +1155,25 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
     # Kick
     melde('… Schlag für Schlag: Kick, Snare, Toms')
     timing_raster = None
+    kh = _schlaege(gm['kick'])
     if timing and song_pfad and os.path.isfile(song_pfad):        # Checkbox „Timing korrigieren“
         try:
             song_t = _mono(song_pfad, n)
             _, bt_ = librosa.beat.beat_track(y=song_t, sr=SR, units='samples', start_bpm=85)
             timing_raster, _ = _raster_pruefen(gm['hihat'], np.array(bt_))
+            # 29. Nov 2026 (Yard Man Teil 2, Inhaber: „Timing durcheinander, auch Snare und der Rest“): EIN gemeinsames,
+            # ruhiges Raster für alle Elemente – Wackeln der Beat-Erkennung geglättet und an der Kick ausgerichtet (wie bei
+            # der Hi-Hat). Vorher lief das Raster von Kick/Snare vom Song weg, und „Wackeln reparieren“ zog Schläge falsch.
+            if len(timing_raster) > 12:
+                timing_raster = _beats_glatt(timing_raster)
+                timing_raster, ka_ = _beats_an_kick(timing_raster, [s_ for s_, _ in kh])
+                kf_ = None
+                if os.environ.get('RASTER_FEIN', '1') == '1':
+                    timing_raster, kf_ = _beats_fein(timing_raster, [[s_ for s_, _ in kh], [s_ for s_, _ in _schlaege(gm['snare'])],
+                                                                          [s_ for s_, _ in _schlaege(gm['hihat'], unter=24)]])
+                ber['timing_raster'] = dict(kick_anker=ka_, kick_fein=kf_, beats=len(timing_raster))
         except Exception:
             timing_raster = None
-    kh = _schlaege(gm['kick'])
     kh = _kick_grundmuster(kh, ost('kick'), _mono(s53['congas'], n) if s53.get('congas') and os.path.isfile(s53['congas']) else None,
                            _mono(song_pfad, n) if song_pfad and os.path.isfile(song_pfad) else None, ber)
     spuren['kick'] = setze(kh, _gruppen_wahl(LIB, ber, 'kick', 'kick', kh, ost('kick'), max_gr=1, tonw=1.0, k_trommel=1), orig=ost('kick'), teil='kick')
@@ -1141,7 +1418,8 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
     per = _mono(s53['percussion'], n) if s53.get('percussion') and os.path.isfile(s53['percussion']) else np.zeros(n, np.float32)
     tamb = _mono(s53['tambourine'], n) if s53.get('tambourine') and os.path.isfile(s53['tambourine']) and \
         s53.get('hh') and os.path.isfile(s53['hh']) else None       # 25. Nov: Tamburin nur mit echter 53er-Hi-Hat
-    HP = hihat_hoermodell(song_hm, q53, ost('hihat'), per, andere, samples, melde, tamb=tamb, kick=[s for s, _ in kh])
+    HP = hihat_hoermodell(song_hm, q53, ost('hihat'), per, andere, samples, melde, tamb=tamb, kick=[s for s, _ in kh],
+                           beats_fest=timing_raster)
     hh_y, hh_info = _hh_spielen(HP, ref90, n)
     korr = {}
     if trennen_fn is not None and HP['plan']:             # Selbstprüfung: Ausschnitt trennen, Pegel je Stelle angleichen
@@ -1168,7 +1446,7 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
     # (50 % der Hülle) jedes klaren Schlags wird mit dem Original verglichen; der typische Versatz (Median, kommt vom
     # Anschlag der Aufnahme, nicht vom Schlagzeuger) wird für die ganze Spur ausgeglichen.
     try:
-        ref_ = dict(kick=(ost('kick'), 40, 150), snare=(ost('snare'), 1000, 5000), hihat=(q53, 6000, 14000))
+        ref_ = dict(kick=(ost('kick'), 40, 150), snare=(ost('snare'), 1000, 5000))   # 29. Nov: Hi-Hat nicht mehr – sie liegt Schlag für Schlag an den Original-Spitzen (der Anschlag-Vergleich zog sie 10 ms zu früh)
         vs_ = {}
         for t_, (o_, lo_, hi_) in ref_.items():
             if t_ not in spuren:
@@ -1232,7 +1510,31 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
         ber['pegel_wie_original'] = pg_
     except Exception as e_:  # noqa: BLE001
         ber['pegel_wie_original'] = dict(fehler=str(e_)[:200])
+    # 29. Nov 2026: Selbstkontrolle Schlag für Schlag – jedes Element gegen seine Original-Teilspur (treffer.py)
+    try:
+        import treffer as TR
+        tf_ = {}
+        kick_snare_ = [g_[0] for t_ in ('kick', 'snare') for g_ in gespielt.get(t_, [])]
+        for t_ in ('kick', 'snare', 'hihat', 'toms', 'becken'):
+            if t_ not in spuren:
+                continue
+            if t_ == 'hihat':
+                o_ = q53 if q53 is not None else ost('hihat')
+            elif t_ == 'becken':
+                tb_ = [q_ for q_ in ('crash', 'ride') if os.path.isfile(os.path.join(teile_roh, q_ + '.flac'))]
+                o_ = sum(ost(q_) for q_ in tb_) if tb_ else None
+            else:
+                o_ = ost(t_)
+            if o_ is None:
+                continue
+            v_ = TR.vergleich(spuren[t_].mean(1), o_, t_, stoer=kick_snare_ if t_ == 'hihat' else None)
+            if v_:
+                tf_[t_] = v_
+        ber['treffer'] = tf_
+        melde('… Selbstkontrolle: ' + ', '.join(f"{k_} {100 * v_['getroffen']:.0f} % getroffen" for k_, v_ in tf_.items()))
+    except Exception as e_:  # noqa: BLE001
+        ber['treffer'] = dict(fehler=str(e_)[:200])
     ber['_gespielt'] = gespielt          # 23. Nov: genau die gespielten Schläge -> MIDI (wird vor dem Bericht entfernt)
-    ber['hihat'] = dict(muster=hh_info, korrektur_db=korr, tempo=round(HP['tempo'], 1), schlaege=len(HP['plan']), stellen_53er_db=HP.get('stellen_53er_db'), raster=HP.get('raster'), tamburin=HP.get('tamburin'), katalog=HP.get('katalog'), zaehlung=HP.get('zaehlung'),
+    ber['hihat'] = dict(muster=hh_info, korrektur_db=korr, tempo=round(HP['tempo'], 1), schlaege=len(HP['plan']), stellen_53er_db=HP.get('stellen_53er_db'), raster=HP.get('raster'), tamburin=HP.get('tamburin'), katalog=HP.get('katalog'), zaehlung=HP.get('zaehlung'), kick_anker=HP.get('kick_anker'), schlag_fuer_schlag=HP.get('schlag_fuer_schlag'),
                        hh_53er_luecken_s=HP.get('hh_53er_luecken_s'))
     return spuren, ber
