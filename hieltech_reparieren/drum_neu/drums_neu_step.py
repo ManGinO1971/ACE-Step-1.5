@@ -1092,64 +1092,6 @@ def _tom_note(hz):
     return 50
 
 
-KI_SPUR_TEIL = {"01_Kick": "kick", "02_Snare": "snare", "03_Snare_hoch": "snare", "04_Rim": "snare", "05_Toms": "toms",
-                "06_HiHat_zu": "hihat", "07_HiHat_halboffen": "hihat", "11_Crash": "becken", "12_China": "becken",
-                "13_Splash": "becken"}
-
-
-def ki_kit_spielen(eingabe, teile_dir, plan, song, ziel, out, rimshot_note, midi_bpm, bericht):
-    """2. Dez 2026 (Hörtest Yard Man Teil 1 + Concrete Babylon Cry, „gut, bauen“): Schlagzeug aus dem KI-Plan
-    (ADTOF + CLAP, siehe ki_plan.py) mit dem Akustik-Set in samples/ai_kit – kit_paket.py rechnet, hier werden die
-    Spuren zu den 5 App-Teilen (kick/snare/hihat/toms/becken) zusammengelegt, MIDI aus genau den gespielten Schlägen."""
-    import subprocess
-    import tempfile
-    import shutil
-    td = tempfile.mkdtemp(prefix="ki_kit_")
-    try:
-        env = dict(os.environ, KI_PLAN=plan)
-        if song and os.path.isfile(song):
-            env["LAUT_SONG"] = song                  # Lautheit wie der ganze Original-Song
-        r = subprocess.run([sys.executable, os.path.join(HIER, "kit_paket.py"), eingabe, teile_dir,
-                            os.path.join(kr.SAMPLES, "ai_kit"), td], env=env, capture_output=True, text=True, timeout=3600)
-        if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout)[-400:])
-        kb = json.load(open(os.path.join(td, "bericht.json"), encoding="utf-8"))
-        sp_dir = os.path.join(td, "spuren")
-        mix, _ = sf.read(os.path.join(sp_dir, "00_Schlagzeug_komplett.wav"), always_2d=True)
-        neu = {t: np.zeros((len(mix), 2)) for t in TEILE}
-        for f in sorted(os.listdir(sp_dir)):
-            k = os.path.splitext(f)[0]
-            if k in KI_SPUR_TEIL:
-                y, _ = sf.read(os.path.join(sp_dir, f), always_2d=True)
-                n_ = min(len(y), len(mix))
-                neu[KI_SPUR_TEIL[k]][:n_] += y[:n_, :2]
-        sf.write(out, mix, SR, subtype="PCM_24")
-        for t, y in neu.items():
-            sf.write(os.path.join(ziel, f"{t}_neu.flac"), y.astype(np.float32), SR, subtype="PCM_24")
-        for f in os.listdir(sp_dir):                 # die feinen Spuren (Rim, hohe Snare, halboffene Hi-Hat …) zum Weiterbearbeiten
-            if f != "00_Schlagzeug_komplett.wav":
-                shutil.copy2(os.path.join(sp_dir, f), os.path.join(ziel, "ki_" + f))
-        gesp = {}
-        for spur, an, g, name, hz in json.load(open(os.path.join(td, "gespielt.json"))):
-            t = KI_SPUR_TEIL.get(spur)
-            if t == "snare":
-                gesp.setdefault(t, []).append((an, g, {"note": 37 if spur == "04_Rim" else 38}))
-            elif t == "toms":
-                gesp.setdefault(t, []).append((an, g, {"tom_hz": hz or 120}))
-            elif t == "hihat":
-                gesp.setdefault(t, []).append((an, g, name, 0.0 if spur == "07_HiHat_halboffen" else -99.0))
-            elif t:
-                gesp.setdefault(t, []).append((an, g, name))
-        try:
-            bericht["midi"] = midi_aus_gespielt(eingabe, gesp, ziel, rimshot_note, midi_bpm)
-        except Exception as e:  # noqa: BLE001
-            bericht["midi_ki_fehler"] = str(e)[:200]
-        kb["schlaege"] = {t: len(v) for t, v in gesp.items()}
-        return neu, kb
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
-
-
 def midi_aus_gespielt(eingabe, gespielt, ziel, rimshot_note=37, midi_bpm=120.0):
     """23. Nov 2026: MIDI aus genau den Schlägen, die „Schlag für Schlag“ spielt (Zeit = Einsatz der Aufnahme,
     Velocity aus der gespielten Lautstärke). Schreibt drums_neu.mid (ganzes Schlagzeug) und je Spur <teil>_neu.mid,
@@ -1162,10 +1104,7 @@ def midi_aus_gespielt(eingabe, gespielt, ziel, rimshot_note=37, midi_bpm=120.0):
     for t_, lv, smp in gespielt.get("kick", []):
         noten.setdefault("kick", []).append((t_ / SR, 36, lv, "kick"))
     for t_, lv, smp in gespielt.get("snare", []):
-        if isinstance(smp, dict) and smp.get("note"):          # 2. Dez 2026: KI-Plan sagt Rim (37) oder Snare (38)
-            n_ = (rimshot_note or 37) if smp["note"] == 37 else 38
-        else:
-            n_ = alt_note(t_ / SR, {37, 40}, 38) if rimshot_note else 38
+        n_ = alt_note(t_ / SR, {37, 40}, 38) if rimshot_note else 38
         noten.setdefault("snare", []).append((t_ / SR, n_, lv, "snare"))
     tom_hz = sorted({round(smp.get("tom_hz", 120)) for _, _, smp in gespielt.get("toms", [])})
     tn = {}
@@ -1373,13 +1312,10 @@ def main():
     ap.add_argument("--song", default=None, help="ganzer Song (22. Nov 2026: Hi-Hat-Hörmodell, Becken-Pause)")
     ap.add_argument("--ohne-schlag-fuer-schlag", action="store_true", help="nur Stand G (Rückweg)")
     ap.add_argument("--ohne-saeubern", action="store_true", help="Stem nicht auf Hand-Trommeln säubern (Rückweg)")
-    ap.add_argument("--ki-plan", default=None, help="ki_plan.json (2. Dez 2026: ADTOF + CLAP) → Schlagzeug aus dem KI-Plan")
     for _t in ("toms", "snare", "congas", "percussion", "hh", "tambourine"):  # 18./19. Nov: 53er-Spuren; 25. Nov: Tamburin (Hi-Hat)
         ap.add_argument(f"--s53-{_t}", default=None)
     a = ap.parse_args()
     os.makedirs(a.ziel, exist_ok=True)
-    eingabe_orig = a.eingabe                     # 2. Dez 2026: KI-Plan arbeitet mit der ungesäuberten Spur
-    ki_an = bool(a.ki_plan and os.path.isfile(a.ki_plan) and not a.nur)
     try:
         if a.teile_ordner:
             teile_dir = a.teile_ordner
@@ -1392,7 +1328,7 @@ def main():
         # der Schlagzeug-Stem erst gesäubert (Djembe-Bass als zweite Kick, Trommel-Reste als Snare/Toms) und dann noch
         # einmal in Kick/Snare/… getrennt. Ohne Hand-Trommeln bleibt alles wie vorher.
         saeubern_info = None
-        if not a.nur and s53.get("congas") and not a.ohne_saeubern and not ki_an:   # KI-Plan trennt Trommeln selbst
+        if not a.nur and s53.get("congas") and not a.ohne_saeubern:
             try:
                 import stem_saeubern
                 melde("… prüfe auf Hand-Trommeln (Congas/Djembe) im Schlagzeug")
@@ -1453,22 +1389,7 @@ def main():
             bericht["fremd_trommel"] = info_fremd
         if saeubern_info is not None:
             bericht["saeubern"] = saeubern_info
-        ki_ok = False
-        if ki_an:                                  # 2. Dez 2026: KI-Plan (Rückweg: ohne --ki-plan = alles wie vorher)
-            try:
-                melde("… spiele das Schlagzeug nach dem KI-Plan mit dem Akustik-Set (AI_ Acoustic Drums)")
-                neu_ki, kb = ki_kit_spielen(eingabe_orig, teile_roh_sfs, a.ki_plan, a.song, a.ziel, out,
-                                            a.rimshot_note, a.midi_bpm, bericht)
-                bericht["ki_kit"] = kb
-                bericht["schlaege"] = {t: kb.get("schlaege", {}).get(t, 0) for t in TEILE}
-                ki_ok = True
-                melde("✔ Schlagzeug nach KI-Plan fertig (" + ", ".join(f"{k}: {v}" for k, v in kb.get("schlaege", {}).items()) + ")")
-            except Exception as e:  # noqa: BLE001 – dann wie vorher
-                import traceback
-                traceback.print_exc()
-                bericht["ki_kit"] = {"fehler": str(e)[:300]}
-                melde(f"… KI-Plan übersprungen – Schlagzeug wie bisher ({str(e)[:150]})")
-        if not a.nur and not ki_ok:                # 19. Nov 2026: Feinschliff fürs ganze Schlagzeug
+        if not a.nur:                              # 19. Nov 2026: Feinschliff fürs ganze Schlagzeug
             try:
                 import drum_feinschliff as fs
                 neu, fb = fs.feinschliff(a.eingabe, teile_dir, a.ziel, s53.get("snare"), s53.get("hh"), melde=melde)
@@ -1530,7 +1451,7 @@ def main():
         if os.path.normpath(str(teile_dir)) == os.path.normpath(os.path.join(a.ziel, "teile_ohne_trommeln")):  # nur selbst erzeugte Zwischen-Teile löschen
             import shutil
             shutil.rmtree(teile_dir, ignore_errors=True)
-        if trommel_info or "feinschliff" in bericht or "ki_kit" in bericht:
+        if trommel_info or "feinschliff" in bericht:
             bericht.update(trommel_info)
             try:                                   # Bericht mit den neuen Einträgen erneut schreiben
                 json.dump(bericht, open(os.path.join(a.ziel, "bericht.json"), "w"), indent=1, ensure_ascii=False)
