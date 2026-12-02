@@ -99,6 +99,25 @@ RUN ( python3.11 -m venv /opt/hieltech_sep_venv \
       && echo "import hieltech_librosa_kompat" > "$SP/zz_hieltech_kompat.pth" \
       && /opt/hieltech_sep_venv/bin/python -c "import importlib.metadata as m, librosa, inspect, torch; print('HIELTECH Trenn-Umgebung: audio-separator', m.version('audio-separator'), '| librosa', librosa.__version__, '| filename ok:', 'filename' in str(inspect.signature(librosa.get_duration)), '| torch', torch.__version__)" ) || true
 
+# NEU (2. Dez 2026, HELTECH Stems Schlagzeug „KI-Plan“): zwei fertig trainierte Hör-Modelle für ALLE Nutzer, nicht nur
+# auf dem Mac des Inhabers. Getrennte Umgebungen, damit die Hauptumgebung unberührt bleibt. Schlägt etwas fehl, läuft
+# der Build durch – das Schlagzeug rechnet dann wie bisher ohne KI-Plan.
+#  • ADTOF (Zehren et al., Kick/Snare/Hi-Hat/Toms/Becken je Schlag). TensorFlow fest auf 2.15.0 (neuere Fassungen
+#    waren beim Test auf dem Mac kaputt).
+RUN ( python3.10 -m venv /opt/hieltech_adtof_venv \
+      && /opt/hieltech_adtof_venv/bin/pip install --no-cache-dir "pip==24.0" Cython numpy \
+      && /opt/hieltech_adtof_venv/bin/pip install --no-cache-dir "git+https://github.com/MZehren/ADTOF.git" \
+      && /opt/hieltech_adtof_venv/bin/pip install --no-cache-dir "tensorflow==2.15.0" pretty_midi librosa soundfile \
+      && /opt/hieltech_adtof_venv/bin/python -c "from adtof.model.model import Model; m, h = Model.modelFactory(modelName='Frame_RNN', scenario='adtofAll', fold=0); print('HIELTECH ADTOF bereit', m.weightLoadedFlag)" ) || true
+#  • CLAP (LAION, CC0): Toms gegen Handtrommeln. Die Gewichte (2,35 GB) kommen beim ersten Lauf aufs Volume
+#    (/runpod-volume/hieltech_modelle/clap) und bleiben dort, statt das Image zu vergrößern.
+RUN ( python3.11 -m venv /opt/hieltech_clap_venv \
+      && /opt/hieltech_clap_venv/bin/pip install --no-cache-dir "pip==24.0" \
+      && /opt/hieltech_clap_venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 \
+            "torch==2.7.1" "torchaudio==2.7.1" "torchvision==0.22.1" \
+      && /opt/hieltech_clap_venv/bin/pip install --no-cache-dir laion-clap librosa soundfile \
+      && /opt/hieltech_clap_venv/bin/python -c "import laion_clap; print('HIELTECH CLAP bereit')" ) || true
+
 # NEU (10. Okt 2026): RVC-Basismodelle (hubert_base.pt, rmvpe.pt) laedt
 # rvc-python sonst bei JEDEM frischen Worker beim ersten Stimmwechsel erst
 # aus dem Internet nach (mehrere hundert MB). Hier einmal beim Build.

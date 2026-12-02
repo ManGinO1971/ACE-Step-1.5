@@ -1401,6 +1401,14 @@ def main():
         else:
             melde("… trenne Schlagzeug in Kick/Snare/Toms/Hi-Hat/Becken (dauert einige Minuten)")
             teile_dir = trennen(a.eingabe, a.ziel, a.modelle)
+        # 2. Dez 2026: KI-Plan (ADTOF + CLAP) – hier im Schlagzeug-Schritt, damit er auf dem Mac UND auf RunPod für
+        # alle Nutzer gleich läuft (Modelle: Mac-Umgebungen bzw. Image/Volume). Fehlen sie, bleibt die bewährte Kette.
+        if not a.ki_plan and not a.nur and os.environ.get("HIELTECH_KI_PLAN", "").strip().lower() != "aus":
+            try:
+                import ki_plan as _kp
+                a.ki_plan = _kp.machen(a.eingabe, a.song, os.path.join(a.ziel, "ki"), melde=melde)
+            except Exception as e:  # noqa: BLE001
+                melde(f"… KI-Plan übersprungen ({str(e)[:150]})")
         trommel_info = {}
         s53 = {t: getattr(a, f"s53_{t}") for t in ("toms", "snare", "congas", "percussion", "hh", "tambourine")}
         # 28. Nov 2026 (Money Tumble Down, „gut, bauen“): spielen Hand-Trommeln (Congas/Djembe) laut und oft mit, wird
