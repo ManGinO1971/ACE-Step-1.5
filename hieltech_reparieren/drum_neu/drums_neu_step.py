@@ -1092,6 +1092,81 @@ def _tom_note(hz):
     return 50
 
 
+KI_SPUR_TEIL = {"01_Kick": "kick", "02_Snare": "snare", "03_Snare_hoch": "snare", "04_Rim": "snare", "05_Toms": "toms",
+                "06_HiHat": "hihat", "11_Becken": "becken"}
+
+
+def ki_kombi(eingabe, teile_dir, plan, song, ziel, out, sfs_gespielt, rimshot_note, midi_bpm, bericht):
+    """2. Dez 2026: bewährte Kette + KI-Plan. Kick/Rim/Snare: kit_paket.py (ADTOF hört, Akustik-Set ai_kit).
+    Hi-Hat: hh_stil.py (24 eigene Stile, durchgehend, Pause nur wo wirklich keine Hi-Hat). Toms/Becken: unverändert
+    aus der bewährten Kette. Alles zusammen so laut wie der ganze Song."""
+    import subprocess
+    import tempfile
+    import shutil
+    td = tempfile.mkdtemp(prefix="ki_kombi_")
+    kit = os.path.join(kr.SAMPLES, "ai_kit")
+    info = {}
+    try:
+        alt = {t: os.path.join(ziel, f"{t}_neu.flac") for t in TEILE}
+        hh_wav = alt["hihat"]; hh_ev = None
+        try:
+            import hh_stil
+            hb = hh_stil.ausfuehren(eingabe, teile_dir, plan, os.path.join(kit, "HiHat_Stile_Muster.json"), kit,
+                                    os.path.join(td, "hihat_stil.wav"), melde=melde)
+            hh_wav = os.path.join(td, "hihat_stil.wav"); hh_ev = hb.pop("_events", None)
+            info["hihat"] = hb; info["hihat_stile"] = hb.get("stile_im_song")
+        except Exception as e:  # noqa: BLE001 – Hi-Hat der bewährten Kette bleibt
+            info["hihat"] = {"fehler": str(e)[:200], "genommen": "bewährte Methode"}
+        env = dict(os.environ, KI_PLAN=plan, EXTERN_HIHAT=hh_wav, EXTERN_BECKEN=alt["becken"], EXTERN_TOMS=alt["toms"],
+                   EXTERN_KICK=alt["kick"])
+        if song and os.path.isfile(song):
+            env["LAUT_SONG"] = song
+        r = subprocess.run([sys.executable, os.path.join(HIER, "kit_paket.py"), eingabe, teile_dir, kit, td],
+                           env=env, capture_output=True, text=True, timeout=3600)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout)[-400:])
+        kb = json.load(open(os.path.join(td, "bericht.json"), encoding="utf-8"))
+        info["kit"] = {k: kb.get(k) for k in ("kick", "snare_grund", "snare", "snare_von_ki_ergaenzt", "lautheit",
+                                              "element_lautstaerke_korrektur_db", "ki_plan")}
+        sp = os.path.join(td, "spuren")
+        mix, _ = sf.read(os.path.join(sp, "00_Schlagzeug_komplett.wav"), always_2d=True)
+        neu = {t: np.zeros((len(mix), 2)) for t in TEILE}
+        for f in sorted(os.listdir(sp)):
+            k = os.path.splitext(f)[0]
+            if k in KI_SPUR_TEIL:
+                y, _ = sf.read(os.path.join(sp, f), always_2d=True)
+                n_ = min(len(y), len(mix)); neu[KI_SPUR_TEIL[k]][:n_] += y[:n_, :2]
+        sf.write(out, mix, SR, subtype="PCM_24")
+        for t, y in neu.items():
+            sf.write(os.path.join(ziel, f"{t}_neu.flac"), y.astype(np.float32), SR, subtype="PCM_24")
+        for f in ("02_Snare.wav", "03_Snare_hoch.wav", "04_Rim.wav"):     # feine Snare-Spuren zum Weiterbearbeiten
+            if os.path.isfile(os.path.join(sp, f)):
+                shutil.copy2(os.path.join(sp, f), os.path.join(ziel, "ki_" + f))
+        # MIDI aus genau dem, was klingt
+        gesp = {}
+        for spur, an, g, name, hz in json.load(open(os.path.join(td, "gespielt.json"))):
+            t = KI_SPUR_TEIL.get(spur)
+            if t == "kick":
+                gesp.setdefault(t, []).append((an, g, name))
+            elif t == "snare":
+                gesp.setdefault(t, []).append((an, g, {"note": 37 if spur == "04_Rim" else 38}))
+        for t in ("toms", "becken"):
+            if sfs_gespielt and sfs_gespielt.get(t):
+                gesp[t] = sfs_gespielt[t]
+        if hh_ev:
+            gesp["hihat"] = [(s_, d_, a_, 0.0 if a_ in ("halboffen", "offen_fuss_zu") else -99.0) for s_, d_, a_ in hh_ev]
+        elif sfs_gespielt and sfs_gespielt.get("hihat"):
+            gesp["hihat"] = sfs_gespielt["hihat"]
+        try:
+            bericht["midi"] = midi_aus_gespielt(eingabe, gesp, ziel, rimshot_note, midi_bpm)
+        except Exception as e:  # noqa: BLE001
+            info["midi_fehler"] = str(e)[:200]
+        bericht["schlaege"] = {t: len(gesp.get(t, [])) for t in TEILE}
+        return info
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def midi_aus_gespielt(eingabe, gespielt, ziel, rimshot_note=37, midi_bpm=120.0):
     """23. Nov 2026: MIDI aus genau den Schlägen, die „Schlag für Schlag“ spielt (Zeit = Einsatz der Aufnahme,
     Velocity aus der gespielten Lautstärke). Schreibt drums_neu.mid (ganzes Schlagzeug) und je Spur <teil>_neu.mid,
@@ -1104,7 +1179,10 @@ def midi_aus_gespielt(eingabe, gespielt, ziel, rimshot_note=37, midi_bpm=120.0):
     for t_, lv, smp in gespielt.get("kick", []):
         noten.setdefault("kick", []).append((t_ / SR, 36, lv, "kick"))
     for t_, lv, smp in gespielt.get("snare", []):
-        n_ = alt_note(t_ / SR, {37, 40}, 38) if rimshot_note else 38
+        if isinstance(smp, dict) and smp.get("note"):          # 2. Dez 2026: KI-Plan sagt Rim (37) oder Snare (38)
+            n_ = (rimshot_note or 37) if smp["note"] == 37 else 38
+        else:
+            n_ = alt_note(t_ / SR, {37, 40}, 38) if rimshot_note else 38
         noten.setdefault("snare", []).append((t_ / SR, n_, lv, "snare"))
     tom_hz = sorted({round(smp.get("tom_hz", 120)) for _, _, smp in gespielt.get("toms", [])})
     tn = {}
@@ -1312,6 +1390,7 @@ def main():
     ap.add_argument("--song", default=None, help="ganzer Song (22. Nov 2026: Hi-Hat-Hörmodell, Becken-Pause)")
     ap.add_argument("--ohne-schlag-fuer-schlag", action="store_true", help="nur Stand G (Rückweg)")
     ap.add_argument("--ohne-saeubern", action="store_true", help="Stem nicht auf Hand-Trommeln säubern (Rückweg)")
+    ap.add_argument("--ki-plan", default=None, help="ki_plan.json (2. Dez 2026: ADTOF + CLAP) → Kick/Rim/Snare aus KI-Plan, Hi-Hat nach Stil")
     for _t in ("toms", "snare", "congas", "percussion", "hh", "tambourine"):  # 18./19. Nov: 53er-Spuren; 25. Nov: Tamburin (Hi-Hat)
         ap.add_argument(f"--s53-{_t}", default=None)
     a = ap.parse_args()
@@ -1413,6 +1492,7 @@ def main():
                                                   trennen_fn=_hh_trennen, melde=melde, timing=a.timing_korrigieren)
                         neu = neu2
                         gespielt = sb.pop("_gespielt", None)
+                        sfs_gespielt = gespielt
                         bericht["schlag_fuer_schlag"] = sb
                         if gespielt:                      # 23. Nov 2026: MIDI genau aus dem, was klingt (+ je Spur)
                             try:
@@ -1448,10 +1528,26 @@ def main():
                 traceback.print_exc()
                 bericht["feinschliff"] = {"fehler": str(e)[:300]}
                 melde(f"… Feinschliff übersprungen – bisherige Reparatur bleibt ({str(e)[:150]})")
+        # 2. Dez 2026 (Inhaber, „baue mir den kompletten Plan“): die bewährte Kette oben bleibt unverändert (53er,
+        # Säubern, Schlag für Schlag, Hörmodell, Becken, Toms). Danach – nur mit KI-Plan – ersetzt die KI Kick und
+        # Rim/Snare, die Hi-Hat kommt aus den 24 eigenen Stilen (hh_stil.py), Becken und Toms bleiben wie oben.
+        # Lautheit wie der ganze Song. Bei jedem Fehler bleibt das Ergebnis der bewährten Kette.
+        if a.ki_plan and os.path.isfile(a.ki_plan) and not a.nur and isinstance(bericht.get("feinschliff"), dict) \
+                and "fehler" not in bericht["feinschliff"]:
+            try:
+                melde("… KI-Plan: Kick und Rim/Snare aus der KI, Hi-Hat nach Stil, Becken/Toms wie bisher")
+                bericht["ki_kombi"] = ki_kombi(a.eingabe, teile_roh_sfs, a.ki_plan, a.song, a.ziel, out,
+                                               locals().get("sfs_gespielt"), a.rimshot_note, a.midi_bpm, bericht)
+                melde("✔ KI-Plan fertig (Hi-Hat-Stil: " + ", ".join(bericht["ki_kombi"].get("hihat_stile", ["bisher"])) + ")")
+            except Exception as e:  # noqa: BLE001 – dann bleibt die bewährte Kette
+                import traceback
+                traceback.print_exc()
+                bericht["ki_kombi"] = {"fehler": str(e)[:300]}
+                melde(f"… KI-Plan übersprungen – Schlagzeug wie bisher ({str(e)[:150]})")
         if os.path.normpath(str(teile_dir)) == os.path.normpath(os.path.join(a.ziel, "teile_ohne_trommeln")):  # nur selbst erzeugte Zwischen-Teile löschen
             import shutil
             shutil.rmtree(teile_dir, ignore_errors=True)
-        if trommel_info or "feinschliff" in bericht:
+        if trommel_info or "feinschliff" in bericht or "ki_kombi" in bericht:
             bericht.update(trommel_info)
             try:                                   # Bericht mit den neuen Einträgen erneut schreiben
                 json.dump(bericht, open(os.path.join(a.ziel, "bericht.json"), "w"), indent=1, ensure_ascii=False)

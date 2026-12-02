@@ -118,6 +118,11 @@ def legen(spur, d, an, gain_db, ende=None, quelle=None, p=None):
     GESP.append((spur, int(an), float(gain_db), d['name'], d.get('tom_hz')))
 
 
+def extern(var):
+    # 2. Dez 2026 (Inhaber): Hi-Hat und Becken kommen aus der bewährten Methode (Schlag für Schlag, Hi-Hat-Hörmodell)
+    x = lese(os.environ[var])[:N]; return np.pad(x, ((0, N - len(x)), (0, 0)))
+
+
 def stimmen(d, hz_ziel):
     hz = ton(d['x'].mean(1), d['pk'])
     if hz <= 0 or hz_ziel <= 0:
@@ -249,151 +254,163 @@ for i in info:
 ber['snare'] = zahl
 
 # ================================================= Toms: EIN Satz normaler Toms (Toms_1: 86/99/114/138 Hz), nach Tonhöhe sortiert
-TSET = sorted([klang(n) for n in ('Tom_tief-Stand_laut_74Hz_lang_Neu_2205-6.1.wav', 'Tom_tief-Stand_86Hz_lang_AI_3005-4.wav', 'Tom_mittel_99Hz_lang_AI_3005-5.wav',
-                                  'Tom_mittel_114Hz_lang_AI_3005-6.wav', 'Tom_hoch_138Hz_lang_AI_3005-7.wav')],
-              key=lambda d: ton(d['x'].mean(1), d['pk']))
-TH = schlaege(M['toms'], 32); ttop = max([l for _, l in TH] or [0])
-T_BODEN = 20 * np.log10(np.abs(O).max() + 1e-9) - 26   # darunter nur mit sehr klarem Anstieg im Original
-# Kick-Übersprechen: tiefer Ton (< 100 Hz) genau auf einer Kick = die Kick selbst (ein Schlagzeug hat EINE Kick)
-TH = [h for h in TH if not ((len(kp) and np.min(np.abs(kp - h[0])) < .015 * SR) and (ton(M['toms'], h[0], 50, 400) < 100 or h[1] < ttop - 18))]
-TH = [h for h in TH if not (h[1] < ttop - 18 and any(abs(i['p'] - h[0]) < .015 * SR for i in info))]
-# Gegenprobe: eine echte Tom lässt das Original in ihrem Tonbereich deutlich ansteigen; leise Reste der Trennung nicht.
-SPP = [i['p'] for i in info]
-def echte_tom(p, lv):
-    hz = ton(M['toms'], p, 50, 400); y = band(O_MONO[max(0, p - SR):p + SR], max(40, hz * .7), hz * 1.6)
-    r = anstieg(y, min(p, SR)); auf = (len(kp) and np.min(np.abs(kp - p)) < .03 * SR) or any(abs(q_ - p) < .03 * SR for q_ in SPP)
-    if auf:
-        return r >= 12 and lv >= ttop - 6
-    if r >= 12:
-        return True                               # im Original klar hörbar – auch wenn die Trennspur leise ist
-    if lv < T_BODEN:
-        return False                              # leise Reste der Trennung
-    return r >= 8 or (r >= 5 and nah_grenze(p)) or lv >= ttop - 12      # sehr kräftig in der Tom-Spur (schnelle Folgen klingen ineinander)
-vorher = len(TH); TH = [h for h in TH if echte_tom(*h)]
-if KI is not None:
-    TH = [h for h in TH if ki('toms', h[0]) and KI_TOM_OK(h[0])]
-ber['toms_reste_verworfen'] = vorher - len(TH)
-hzs = [ton(M['toms'], p, 50, 400) for p, _ in TH]
-tz = []
-if TH:
-    # verschiedene Trommeln im Song = Tonhöhen-Gruppen (Abstand > 1,5 HT); tiefste Gruppe → tiefste Tom usw.
-    gr = []
-    for h in sorted(set(round(12 * np.log2(max(z, 40) / 55)) for z in hzs)):
-        if not gr or h - gr[-1][-1] > 1.5:
-            gr.append([h])
-        else:
-            gr[-1].append(h)
-    n_ = len(gr); wahl_ = [TSET[min(len(TSET) - 1, int(round(k * (len(TSET) - 1) / max(1, n_ - 1))) if n_ > 1 else 2)] for k in range(n_)]
-    zur = {}
-    for k, g in enumerate(gr):
-        for h in g:
-            zur[h] = (k, float(55 * 2 ** (np.mean(g) / 12)))
-    for (p, lv), z in zip(TH, hzs):
-        k, hz_g = zur[round(12 * np.log2(max(z, 40) / 55))]
-        d, ht = stimmen(wahl_[k], hz_g); d = dict(d, tom_hz=hz_g); tz.append((p, lv, k, d, ht))
-for j, (p, lv, k, d, ht) in enumerate(tz):
-    nxt = [q_ for q_, _, k2, _, _ in tz[j + 1:] if k2 == k]
-    g_t = leben(lv, ttop, 0.3, 3) if lv >= ttop - 12 else lv - ttop
-    legen('05_Toms', d, anschlag(M['toms'], p), g_t, nxt[0] if nxt else None, 'toms', p)
-ber['toms'] = [dict(t=round(p / SR, 2), trommel=d['name'].split('_AI')[0], gestimmt_ht=round(ht, 1)) for p, lv, k, d, ht in tz]
+if not os.environ.get('EXTERN_TOMS'):
+    TSET = sorted([klang(n) for n in ('Tom_tief-Stand_laut_74Hz_lang_Neu_2205-6.1.wav', 'Tom_tief-Stand_86Hz_lang_AI_3005-4.wav', 'Tom_mittel_99Hz_lang_AI_3005-5.wav',
+                                      'Tom_mittel_114Hz_lang_AI_3005-6.wav', 'Tom_hoch_138Hz_lang_AI_3005-7.wav')],
+                  key=lambda d: ton(d['x'].mean(1), d['pk']))
+    TH = schlaege(M['toms'], 32); ttop = max([l for _, l in TH] or [0])
+    T_BODEN = 20 * np.log10(np.abs(O).max() + 1e-9) - 26   # darunter nur mit sehr klarem Anstieg im Original
+    # Kick-Übersprechen: tiefer Ton (< 100 Hz) genau auf einer Kick = die Kick selbst (ein Schlagzeug hat EINE Kick)
+    TH = [h for h in TH if not ((len(kp) and np.min(np.abs(kp - h[0])) < .015 * SR) and (ton(M['toms'], h[0], 50, 400) < 100 or h[1] < ttop - 18))]
+    TH = [h for h in TH if not (h[1] < ttop - 18 and any(abs(i['p'] - h[0]) < .015 * SR for i in info))]
+    # Gegenprobe: eine echte Tom lässt das Original in ihrem Tonbereich deutlich ansteigen; leise Reste der Trennung nicht.
+    SPP = [i['p'] for i in info]
+    def echte_tom(p, lv):
+        hz = ton(M['toms'], p, 50, 400); y = band(O_MONO[max(0, p - SR):p + SR], max(40, hz * .7), hz * 1.6)
+        r = anstieg(y, min(p, SR)); auf = (len(kp) and np.min(np.abs(kp - p)) < .03 * SR) or any(abs(q_ - p) < .03 * SR for q_ in SPP)
+        if auf:
+            return r >= 12 and lv >= ttop - 6
+        if r >= 12:
+            return True                               # im Original klar hörbar – auch wenn die Trennspur leise ist
+        if lv < T_BODEN:
+            return False                              # leise Reste der Trennung
+        return r >= 8 or (r >= 5 and nah_grenze(p)) or lv >= ttop - 12      # sehr kräftig in der Tom-Spur (schnelle Folgen klingen ineinander)
+    vorher = len(TH); TH = [h for h in TH if echte_tom(*h)]
+    if KI is not None:
+        TH = [h for h in TH if ki('toms', h[0]) and KI_TOM_OK(h[0])]
+    ber['toms_reste_verworfen'] = vorher - len(TH)
+    hzs = [ton(M['toms'], p, 50, 400) for p, _ in TH]
+    tz = []
+    if TH:
+        # verschiedene Trommeln im Song = Tonhöhen-Gruppen (Abstand > 1,5 HT); tiefste Gruppe → tiefste Tom usw.
+        gr = []
+        for h in sorted(set(round(12 * np.log2(max(z, 40) / 55)) for z in hzs)):
+            if not gr or h - gr[-1][-1] > 1.5:
+                gr.append([h])
+            else:
+                gr[-1].append(h)
+        n_ = len(gr); wahl_ = [TSET[min(len(TSET) - 1, int(round(k * (len(TSET) - 1) / max(1, n_ - 1))) if n_ > 1 else 2)] for k in range(n_)]
+        zur = {}
+        for k, g in enumerate(gr):
+            for h in g:
+                zur[h] = (k, float(55 * 2 ** (np.mean(g) / 12)))
+        for (p, lv), z in zip(TH, hzs):
+            k, hz_g = zur[round(12 * np.log2(max(z, 40) / 55))]
+            d, ht = stimmen(wahl_[k], hz_g); d = dict(d, tom_hz=hz_g); tz.append((p, lv, k, d, ht))
+    for j, (p, lv, k, d, ht) in enumerate(tz):
+        nxt = [q_ for q_, _, k2, _, _ in tz[j + 1:] if k2 == k]
+        g_t = leben(lv, ttop, 0.3, 3) if lv >= ttop - 12 else lv - ttop
+        legen('05_Toms', d, anschlag(M['toms'], p), g_t, nxt[0] if nxt else None, 'toms', p)
+    ber['toms'] = [dict(t=round(p / SR, 2), trommel=d['name'].split('_AI')[0], gestimmt_ht=round(ht, 1)) for p, lv, k, d, ht in tz]
+
+else:
+    SP['05_Toms'] = extern('EXTERN_TOMS'); ber['toms'] = 'bewährte Methode (Toms wie vor den KI-Modellen)'
 
 # ================================================= Hi-Hat: Rollen
-HHn = schlaege(M['hihat'], 32); htop = max([l for _, l in HHn] or [-100])
-HHn = [h for h in HHn if not (len(kp) and np.min(np.abs(kp - h[0])) < .010 * SR and h[1] < htop - 22)]
-if KI is not None:     # Hi-Hat nur, wo die KI eine Hi-Hat hört (leise Zwischenschläge: Hi-Hat innerhalb eines Viertels)
-    HHn = [h for h in HHn if ki('hihat', h[0]) or ki('hihat', h[0], q / SR)]
-    HHn, ber['hihat_von_ki_ergaenzt'] = ki_ergaenzen('hihat', HHn, M['hihat'])
-LAUT = [klang('HiHat_zu_leise_140ms_Nr0426-195.wav'), klang('HiHat_zu_leise_150ms_Nr0426-145.wav'), klang('HiHat_zu_leise_110ms_Nr0426-143.370.wav')]
-HALB = klang('HiHat_halboffen_mittel_460ms_Nr0426-205.1.wav')
-GH = [klang('HiHat_zu_leise_110ms_Nr0426-143.371.wav'), klang('HiHat_zu_leise_170ms_Nr0426-147.188.wav')]
-def abfall(p, nx):
-    if nx - p < int(.1 * SR):
-        return None
-    a = np.sqrt(np.mean(M['hihat'][p:p + 441] ** 2)); b = np.sqrt(np.mean(M['hihat'][p + int(.08 * SR):p + int(.09 * SR)] ** 2))
-    return 20 * np.log10(a / (b + 1e-12) + 1e-12)
-lvl = {0.0: [], 0.5: []}; ab_v = []
-for j, (p, lv) in enumerate(HHn):
-    r = phase8(p)
-    if r is not None:
-        lvl[r].append(lv)
-    a = abfall(p, HHn[j + 1][0] if j + 1 < len(HHn) else N)
-    if a is not None and r == 0.0:
-        ab_v.append(a)
-med = {r: (np.median(v) if v else htop) for r, v in lvl.items()}
-offen_grenze = np.percentile(ab_v, 20) if ab_v else 0     # die am längsten ausklingenden Viertel → halboffen
-zl = {}; v_i = 0; g_i = 0
-for j, (p, lv) in enumerate(HHn):
-    r = phase8(p); an = anschlag(M['hihat'], p); ende = HHn[j + 1][0] + int(.01 * SR) if j + 1 < len(HHn) else None
-    a = abfall(p, HHn[j + 1][0] if j + 1 < len(HHn) else N)
-    laut = lv > (med[0.0] + med[0.5]) / 2
-    if laut and a is not None and a <= offen_grenze and a < 16:
-        d, g, sp = HALB, -8.5 + leben(lv, med[0.0]), '07_HiHat_halboffen'
-    elif laut:
-        d, g, sp = LAUT[v_i % 3], -2.7 + leben(lv, med[0.0]), '06_HiHat_zu'; v_i += 1
-    else:
-        d, g, sp = GH[g_i % 2], 0.0 + leben(lv, med[0.5]), '06_HiHat_zu'; g_i += 1
-    legen(sp, d, an, g, ende, 'hihat', p); zl[d['name']] = zl.get(d['name'], 0) + 1
-ber['hihat'] = zl
+if not os.environ.get('EXTERN_HIHAT'):
+    HHn = schlaege(M['hihat'], 32); htop = max([l for _, l in HHn] or [-100])
+    HHn = [h for h in HHn if not (len(kp) and np.min(np.abs(kp - h[0])) < .010 * SR and h[1] < htop - 22)]
+    if KI is not None:     # Hi-Hat nur, wo die KI eine Hi-Hat hört (leise Zwischenschläge: Hi-Hat innerhalb eines Viertels)
+        HHn = [h for h in HHn if ki('hihat', h[0]) or ki('hihat', h[0], q / SR)]
+        HHn, ber['hihat_von_ki_ergaenzt'] = ki_ergaenzen('hihat', HHn, M['hihat'])
+    LAUT = [klang('HiHat_zu_leise_140ms_Nr0426-195.wav'), klang('HiHat_zu_leise_150ms_Nr0426-145.wav'), klang('HiHat_zu_leise_110ms_Nr0426-143.370.wav')]
+    HALB = klang('HiHat_halboffen_mittel_460ms_Nr0426-205.1.wav')
+    GH = [klang('HiHat_zu_leise_110ms_Nr0426-143.371.wav'), klang('HiHat_zu_leise_170ms_Nr0426-147.188.wav')]
+    def abfall(p, nx):
+        if nx - p < int(.1 * SR):
+            return None
+        a = np.sqrt(np.mean(M['hihat'][p:p + 441] ** 2)); b = np.sqrt(np.mean(M['hihat'][p + int(.08 * SR):p + int(.09 * SR)] ** 2))
+        return 20 * np.log10(a / (b + 1e-12) + 1e-12)
+    lvl = {0.0: [], 0.5: []}; ab_v = []
+    for j, (p, lv) in enumerate(HHn):
+        r = phase8(p)
+        if r is not None:
+            lvl[r].append(lv)
+        a = abfall(p, HHn[j + 1][0] if j + 1 < len(HHn) else N)
+        if a is not None and r == 0.0:
+            ab_v.append(a)
+    med = {r: (np.median(v) if v else htop) for r, v in lvl.items()}
+    offen_grenze = np.percentile(ab_v, 20) if ab_v else 0     # die am längsten ausklingenden Viertel → halboffen
+    zl = {}; v_i = 0; g_i = 0
+    for j, (p, lv) in enumerate(HHn):
+        r = phase8(p); an = anschlag(M['hihat'], p); ende = HHn[j + 1][0] + int(.01 * SR) if j + 1 < len(HHn) else None
+        a = abfall(p, HHn[j + 1][0] if j + 1 < len(HHn) else N)
+        laut = lv > (med[0.0] + med[0.5]) / 2
+        if laut and a is not None and a <= offen_grenze and a < 16:
+            d, g, sp = HALB, -8.5 + leben(lv, med[0.0]), '07_HiHat_halboffen'
+        elif laut:
+            d, g, sp = LAUT[v_i % 3], -2.7 + leben(lv, med[0.0]), '06_HiHat_zu'; v_i += 1
+        else:
+            d, g, sp = GH[g_i % 2], 0.0 + leben(lv, med[0.5]), '06_HiHat_zu'; g_i += 1
+        legen(sp, d, an, g, ende, 'hihat', p); zl[d['name']] = zl.get(d['name'], 0) + 1
+    ber['hihat'] = zl
+
+else:
+    SP['06_HiHat'] = extern('EXTERN_HIHAT'); ber['hihat'] = 'bewährte Methode (Hi-Hat-Hörmodell)'
 
 # ================================================= Becken: Crash_voll; China/Splash nur wenn klar näher
-BH = schlaege(M['becken'], 26)
-def kurz(p):
-    if p + int(.17 * SR) >= N:
-        return True                               # zu nah am Dateiende zum Prüfen
-    a = 20 * np.log10(np.abs(M['becken'][p:p + int(.01 * SR)]).max() + 1e-9); b = 20 * np.log10(np.abs(M['becken'][p + int(.15 * SR):p + int(.17 * SR)]).max() + 1e-9)
-    return a - b > 25
-BH = [h for h in BH if not kurz(h[0])]
-# Becken müssen im Vergleich zum ganzen Schlagzeug laut genug sein (fast leere Becken-Spur = nur Rauschen/Reste)
-DPK = 20 * np.log10(np.abs(O).max() + 1e-9)
-B_BODEN = DPK - 30                                   # gemessen: echte Becken −8 dB, Reste −25 dB unter der Drum-Spitze
-OH = band(O_MONO, 4000, 12000)
-def anst_b(p):
-    return anstieg(OH[max(0, p - SR):p + SR], min(p, SR), .05, .08)
-kand = [(p, lv, anst_b(p)) for p, lv in BH]
-# Ein Becken klingt lange: 250–350 ms nach dem Schlag sind die Höhen im Original noch da (Hi-Hat/Rim/Kick-Klick nicht)
-def haelt(p):
-    if p + int(.35 * SR) >= N:
-        return False
-    a = np.sqrt(np.mean(OH[p:p + int(.03 * SR)] ** 2)) + 1e-12; b = np.sqrt(np.mean(OH[p + int(.25 * SR):p + int(.35 * SR)] ** 2)) + 1e-12
-    vor = np.sqrt(np.mean(OH[max(0, p - int(.3 * SR)):max(1, p - int(.2 * SR))] ** 2)) + 1e-12
-    return 20 * np.log10(a / b) <= 12 and 20 * np.log10(b / vor) >= 4
-def ueber_vorher(p):                               # Höhen 250–350 ms danach gegenüber 200–300 ms davor (Becken klingt weiter)
-    if p + int(.35 * SR) >= N:
-        return 0.0
-    b = np.sqrt(np.mean(OH[p + int(.25 * SR):p + int(.35 * SR)] ** 2)) + 1e-12; vor = np.sqrt(np.mean(OH[max(0, p - int(.3 * SR)):max(1, p - int(.2 * SR))] ** 2)) + 1e-12
-    return float(20 * np.log10(b / vor))
-BMh = band(M['becken'], 4000, 12000)
-def haelt_teil(p):                                 # auch die Becken-Spur selbst muss lange klingen (Song-Reste im Drum-Stem)
-    if p + int(.35 * SR) >= N:
-        return False
-    a = np.sqrt(np.mean(BMh[p:p + int(.03 * SR)] ** 2)) + 1e-12; b = np.sqrt(np.mean(BMh[p + int(.25 * SR):p + int(.35 * SR)] ** 2)) + 1e-12
-    return 20 * np.log10(a / b) <= 15
-kand = [(p, lv, r) for p, lv, r in kand if (r >= 10 or (r >= 6 and nah_grenze(p)) or ueber_vorher(p) >= 10) and haelt(p) and haelt_teil(p) and lv >= B_BODEN]
-if KI is not None:
-    kand = [k_ for k_ in kand if ki('becken', k_[0], .06)]
-BH = []; letzt_b = -10 ** 9
-for p, lv, r in kand:               # kurz hintereinander nur, wenn beide klar da sind
-    if p - letzt_b < 4 * q and r < 18:
-        continue
-    BH.append([p, lv]); letzt_b = p
-ber['becken_kandidaten_echt'] = len(BH)
-CR = klang('Crash_voll_5.3s_AI_3007-5.wav'); CH = klang('China_kurz_1.7s_AI_3006-1.wav'); SPL = klang('Splash_1.3s_AI_3009-1.wav')
-mel = librosa.filters.mel(sr=SR, n_fft=4096, n_mels=32, fmin=200, fmax=16000)
-def farbe(x, p):
-    w = x[p:p + 4096]; w = np.pad(w, (0, 4096 - len(w))); F = 10 * np.log10(mel @ (np.abs(np.fft.rfft(w * np.hanning(4096))) ** 2) + 1e-12); return F - F.mean()
-bk = {}
-for p, lv in BH:
-    F = farbe(M['becken'], p); a = {k: np.sqrt(np.mean((F - farbe(d['x'].mean(1), d['an'])) ** 2)) for k, d in (('crash', CR), ('china', CH), ('splash', SPL))}
-    k = min(a, key=a.get)
-    if k != 'crash' and a[k] > a['crash'] * 0.5:       # China/Splash nur, wenn klar anders als Crash
-        k = 'crash'
-    d, sp = {'crash': (CR, '11_Crash'), 'china': (CH, '12_China'), 'splash': (SPL, '13_Splash')}[k]
-    e = M['becken'][p:p + SR]; ende = None
-    if len(e) > 1000:
-        env = 20 * np.log10(np.array([np.abs(e[i:i + 441]).max() for i in range(0, len(e) - 441, 441)]) + 1e-9)
-        z = np.flatnonzero(env < env[0] - 35); ende = p + int(z[0] * 441) if len(z) else None
-    legen(sp, d, anschlag(M['becken'], p), 0.0 + (lv - max(l for _, l in BH)), ende, 'becken', p); bk[k] = bk.get(k, 0) + 1
-ber['becken'] = bk
+if not os.environ.get('EXTERN_BECKEN'):
+    BH = schlaege(M['becken'], 26)
+    def kurz(p):
+        if p + int(.17 * SR) >= N:
+            return True                               # zu nah am Dateiende zum Prüfen
+        a = 20 * np.log10(np.abs(M['becken'][p:p + int(.01 * SR)]).max() + 1e-9); b = 20 * np.log10(np.abs(M['becken'][p + int(.15 * SR):p + int(.17 * SR)]).max() + 1e-9)
+        return a - b > 25
+    BH = [h for h in BH if not kurz(h[0])]
+    # Becken müssen im Vergleich zum ganzen Schlagzeug laut genug sein (fast leere Becken-Spur = nur Rauschen/Reste)
+    DPK = 20 * np.log10(np.abs(O).max() + 1e-9)
+    B_BODEN = DPK - 30                                   # gemessen: echte Becken −8 dB, Reste −25 dB unter der Drum-Spitze
+    OH = band(O_MONO, 4000, 12000)
+    def anst_b(p):
+        return anstieg(OH[max(0, p - SR):p + SR], min(p, SR), .05, .08)
+    kand = [(p, lv, anst_b(p)) for p, lv in BH]
+    # Ein Becken klingt lange: 250–350 ms nach dem Schlag sind die Höhen im Original noch da (Hi-Hat/Rim/Kick-Klick nicht)
+    def haelt(p):
+        if p + int(.35 * SR) >= N:
+            return False
+        a = np.sqrt(np.mean(OH[p:p + int(.03 * SR)] ** 2)) + 1e-12; b = np.sqrt(np.mean(OH[p + int(.25 * SR):p + int(.35 * SR)] ** 2)) + 1e-12
+        vor = np.sqrt(np.mean(OH[max(0, p - int(.3 * SR)):max(1, p - int(.2 * SR))] ** 2)) + 1e-12
+        return 20 * np.log10(a / b) <= 12 and 20 * np.log10(b / vor) >= 4
+    def ueber_vorher(p):                               # Höhen 250–350 ms danach gegenüber 200–300 ms davor (Becken klingt weiter)
+        if p + int(.35 * SR) >= N:
+            return 0.0
+        b = np.sqrt(np.mean(OH[p + int(.25 * SR):p + int(.35 * SR)] ** 2)) + 1e-12; vor = np.sqrt(np.mean(OH[max(0, p - int(.3 * SR)):max(1, p - int(.2 * SR))] ** 2)) + 1e-12
+        return float(20 * np.log10(b / vor))
+    BMh = band(M['becken'], 4000, 12000)
+    def haelt_teil(p):                                 # auch die Becken-Spur selbst muss lange klingen (Song-Reste im Drum-Stem)
+        if p + int(.35 * SR) >= N:
+            return False
+        a = np.sqrt(np.mean(BMh[p:p + int(.03 * SR)] ** 2)) + 1e-12; b = np.sqrt(np.mean(BMh[p + int(.25 * SR):p + int(.35 * SR)] ** 2)) + 1e-12
+        return 20 * np.log10(a / b) <= 15
+    kand = [(p, lv, r) for p, lv, r in kand if (r >= 10 or (r >= 6 and nah_grenze(p)) or ueber_vorher(p) >= 10) and haelt(p) and haelt_teil(p) and lv >= B_BODEN]
+    if KI is not None:
+        kand = [k_ for k_ in kand if ki('becken', k_[0], .06)]
+    BH = []; letzt_b = -10 ** 9
+    for p, lv, r in kand:               # kurz hintereinander nur, wenn beide klar da sind
+        if p - letzt_b < 4 * q and r < 18:
+            continue
+        BH.append([p, lv]); letzt_b = p
+    ber['becken_kandidaten_echt'] = len(BH)
+    CR = klang('Crash_voll_5.3s_AI_3007-5.wav'); CH = klang('China_kurz_1.7s_AI_3006-1.wav'); SPL = klang('Splash_1.3s_AI_3009-1.wav')
+    mel = librosa.filters.mel(sr=SR, n_fft=4096, n_mels=32, fmin=200, fmax=16000)
+    def farbe(x, p):
+        w = x[p:p + 4096]; w = np.pad(w, (0, 4096 - len(w))); F = 10 * np.log10(mel @ (np.abs(np.fft.rfft(w * np.hanning(4096))) ** 2) + 1e-12); return F - F.mean()
+    bk = {}
+    for p, lv in BH:
+        F = farbe(M['becken'], p); a = {k: np.sqrt(np.mean((F - farbe(d['x'].mean(1), d['an'])) ** 2)) for k, d in (('crash', CR), ('china', CH), ('splash', SPL))}
+        k = min(a, key=a.get)
+        if k != 'crash' and a[k] > a['crash'] * 0.5:       # China/Splash nur, wenn klar anders als Crash
+            k = 'crash'
+        d, sp = {'crash': (CR, '11_Crash'), 'china': (CH, '12_China'), 'splash': (SPL, '13_Splash')}[k]
+        e = M['becken'][p:p + SR]; ende = None
+        if len(e) > 1000:
+            env = 20 * np.log10(np.array([np.abs(e[i:i + 441]).max() for i in range(0, len(e) - 441, 441)]) + 1e-9)
+            z = np.flatnonzero(env < env[0] - 35); ende = p + int(z[0] * 441) if len(z) else None
+        legen(sp, d, anschlag(M['becken'], p), 0.0 + (lv - max(l for _, l in BH)), ende, 'becken', p); bk[k] = bk.get(k, 0) + 1
+    ber['becken'] = bk
+
+else:
+    SP['11_Becken'] = extern('EXTERN_BECKEN'); ber['becken'] = 'bewährte Methode'
 
 # ================================================= EQ-Angleichung je Spur (4 breite Bänder, ±6 dB)
 BAND = [(40, 150), (150, 500), (500, 3000), (3000, 14000)]
@@ -424,9 +441,19 @@ for sp, lst in ORT.items():
     eqb[sp] = [round(g, 1) for g in gains]
 ber['eq_db_tief_koerper_mitte_hoch'] = eqb
 
+# Hi-Hat/Becken aus der bewährten Methode: ihr Verhältnis zur Kick bleibt genau wie dort (gleicher Faktor wie Kick)
+if os.environ.get('EXTERN_KICK') and ('06_HiHat' in SP or '11_Becken' in SP or os.environ.get('EXTERN_TOMS')) and '01_Kick' in SP:
+    _kx = extern('EXTERN_KICK'); _f = np.sqrt(np.mean(SP['01_Kick'] ** 2) / (np.mean(_kx ** 2) + 1e-20))
+    for _s in ('11_Becken', '05_Toms') if os.environ.get('EXTERN_TOMS') else ('11_Becken',):   # Hi-Hat: unten wie die anderen
+        if _s in SP:
+            SP[_s] = SP[_s] * _f
+    ber['extern_faktor_db'] = round(float(20 * np.log10(_f + 1e-12)), 1)
+
 # ================================================= Lautstärke je Element: Original-Verhältnis zur Kick + Grundmischung
-GM = {'02_Snare': -2.2, '03_Snare_hoch': -2.2, '04_Rim': -2.2, '06_HiHat_zu': -4.1, '07_HiHat_halboffen': -4.1, '05_Toms': 3.0, '11_Crash': 1.7, '12_China': 1.7, '13_Splash': 1.7}
-QU = {'02_Snare': 'snare', '03_Snare_hoch': 'snare', '04_Rim': 'snare', '06_HiHat_zu': 'hihat', '07_HiHat_halboffen': 'hihat', '05_Toms': 'toms', '11_Crash': 'becken', '12_China': 'becken', '13_Splash': 'becken'}
+GM = {'06_HiHat': -4.1, '02_Snare': -2.2, '03_Snare_hoch': -2.2, '04_Rim': -2.2, '06_HiHat_zu': -4.1, '07_HiHat_halboffen': -4.1, '05_Toms': 3.0, '11_Crash': 1.7, '12_China': 1.7, '13_Splash': 1.7}
+QU = {'06_HiHat': 'hihat', '02_Snare': 'snare', '03_Snare_hoch': 'snare', '04_Rim': 'snare', '06_HiHat_zu': 'hihat', '07_HiHat_halboffen': 'hihat', '05_Toms': 'toms', '11_Crash': 'becken', '12_China': 'becken', '13_Splash': 'becken'}
+if os.environ.get('EXTERN_TOMS'):
+    QU.pop('05_Toms')                    # Toms der bewährten Methode: Verhältnis zur Kick bleibt wie dort
 def ms(x): return np.mean(x ** 2) + 1e-20
 gruppen = {}
 for sp in SP:
@@ -436,7 +463,7 @@ k_o, k_n = ms(M['kick']), ms(SP['01_Kick'].mean(1)); kor = {}
 for src, sps in gruppen.items():
     n_ = sum(SP[s].mean(1) for s in sps)
     soll = 10 * np.log10(ms(M[src]) / k_o) + GM[sps[0]]; ist = 10 * np.log10(ms(n_) / k_n)
-    g = float(np.clip(soll - ist, -12, 12)); kor[src] = round(g, 1)
+    g = float(np.clip(soll - ist, -30 if sps == ['06_HiHat'] else -12, 30 if sps == ['06_HiHat'] else 12)); kor[src] = round(g, 1)   # Hi-Hat der bewährten Methode ist oft sehr leise
     for s in sps:
         SP[s] *= 10 ** (g / 20)
 ber['element_lautstaerke_korrektur_db'] = kor
@@ -446,7 +473,7 @@ lo = meter.integrated_loudness(O)
 if os.environ.get('LAUT_SONG'):        # 2. Dez 2026: so laut wie der ganze Original-Song (nicht die leisere getrennte Spur)
     lo = meter.integrated_loudness(lese(os.environ['LAUT_SONG']))
 roh = mix; g = 10 ** ((lo - meter.integrated_loudness(roh)) / 20)
-for _ in range(4):                     # Begrenzer nimmt Spitzen weg → nachregeln, bis die Lautheit stimmt
+for _ in range(10):                    # Begrenzer nimmt Spitzen weg → nachregeln, bis die Lautheit stimmt
     mix = roh * g
     gr_ = np.minimum(1, 0.98 / (np.abs(mix).max(1) + 1e-9)); gr_ = uniform_filter1d(minimum_filter1d(gr_, 441), 441)
     mix = np.clip(mix * gr_[:, None], -.99, .99)
