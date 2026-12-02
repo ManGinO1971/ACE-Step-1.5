@@ -1111,8 +1111,9 @@ def ki_kombi(eingabe, teile_dir, plan, song, ziel, out, sfs_gespielt, rimshot_no
         hh_wav = alt["hihat"]; hh_ev = None
         try:
             import hh_stil
-            hb = hh_stil.ausfuehren(eingabe, teile_dir, plan, os.path.join(kit, "HiHat_Stile_Muster.json"), kit,
-                                    os.path.join(td, "hihat_stil.wav"), melde=melde)
+            # 3. Dez 2026: Stil nach Schlägen, tempo-unabhängig, Hi-Hat spielt durch (hh_stil.ausfuehren_d)
+            hb = hh_stil.ausfuehren_d(eingabe, teile_dir, plan, os.path.join(kit, "HiHat_Stile_Muster.json"), kit,
+                                      os.path.join(td, "hihat_stil.wav"), melde=melde)
             hh_wav = os.path.join(td, "hihat_stil.wav"); hh_ev = hb.pop("_events", None)
             info["hihat"] = hb; info["hihat_stile"] = hb.get("stile_im_song")
         except Exception as e:  # noqa: BLE001 – Hi-Hat der bewährten Kette bleibt
@@ -1124,7 +1125,13 @@ def ki_kombi(eingabe, teile_dir, plan, song, ziel, out, sfs_gespielt, rimshot_no
         r = subprocess.run([sys.executable, os.path.join(HIER, "kit_paket.py"), eingabe, teile_dir, kit, td],
                            env=env, capture_output=True, text=True, timeout=3600)
         if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout)[-400:])
+            # 2. Dez 2026 (Inhaber: Hi-Hat klang nicht nach den eigenen Stilen): scheitert Kick/Snare aus der KI,
+            # bleibt die Stil-Hi-Hat trotzdem drin – Kick/Snare/Toms/Becken dann wie aus der bewährten Kette.
+            if hh_ev is None:
+                raise RuntimeError((r.stderr or r.stdout)[-400:])
+            info["kit"] = {"fehler": (r.stderr or r.stdout)[-300:], "genommen": "bewährte Kette, Hi-Hat nach Stil"}
+            info.update(_nur_hihat_stil(ziel, out, hh_wav, hh_ev, eingabe, sfs_gespielt, rimshot_note, midi_bpm, bericht))
+            return info
         kb = json.load(open(os.path.join(td, "bericht.json"), encoding="utf-8"))
         info["kit"] = {k: kb.get(k) for k in ("kick", "snare_grund", "snare", "snare_von_ki_ergaenzt", "lautheit",
                                               "element_lautstaerke_korrektur_db", "ki_plan")}
@@ -1165,6 +1172,33 @@ def ki_kombi(eingabe, teile_dir, plan, song, ziel, out, sfs_gespielt, rimshot_no
         return info
     finally:
         shutil.rmtree(td, ignore_errors=True)
+
+
+def _nur_hihat_stil(ziel, out, hh_wav, hh_ev, eingabe, sfs_gespielt, rimshot_note, midi_bpm, bericht):
+    """2./3. Dez 2026: nur die Hi-Hat durch die Stil-Hi-Hat ersetzen (Kick/Snare/Toms/Becken aus der bewährten Kette),
+    danach feste Studio-Mischung + Lautstärke-Kontrolle (studio_mischung.py). Summe = ganzes Schlagzeug."""
+    import studio_mischung
+    teil = {}
+    for t in TEILE:
+        y, _ = sf.read(os.path.join(ziel, f"{t}_neu.flac"), always_2d=True)
+        teil[t] = y[:, :2].astype(np.float64)
+    n = len(teil["kick"])
+    h, sr_ = sf.read(hh_wav, always_2d=True)
+    h = h[:n, :2].astype(np.float64)
+    teil["hihat"] = np.pad(h, ((0, n - len(h)), (0, 0)))
+    mix, fertig, bm = studio_mischung.aufnahme(teil, {t: t for t in TEILE})
+    sf.write(out, mix.astype(np.float32), SR, subtype="PCM_24")
+    for t, y in fertig.items():
+        sf.write(os.path.join(ziel, f"{t}_neu.flac"), y.astype(np.float32), SR, subtype="PCM_24")
+    gesp = dict(sfs_gespielt or {})
+    gesp["hihat"] = [(s_, d_, a_, 0.0 if a_ in ("halboffen", "offen_fuss_zu") else -99.0) for s_, d_, a_ in hh_ev]
+    try:
+        bericht["midi"] = midi_aus_gespielt(eingabe, gesp, ziel, rimshot_note, midi_bpm)
+    except Exception as e:  # noqa: BLE001
+        bericht["midi_fehler"] = str(e)[:200]
+    bericht["schlaege"] = dict(bericht.get("schlaege") or {}, hihat=len(hh_ev))
+    return {"nur_hihat_stil": {"mischung": {g: v["geaendert_db"] for g, v in bm["mischung"].items()},
+                               "kontrolle": bm["kontrolle"], "kontrolle_ok": bm["kontrolle_ok"]}}
 
 
 def midi_aus_gespielt(eingabe, gespielt, ziel, rimshot_note=37, midi_bpm=120.0):

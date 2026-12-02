@@ -5,6 +5,10 @@ jedem Takt gespielt wird, nimmt für den Song die 1–3 Stile, die wirklich vork
 eigenen Hi-Hat-Klängen. Aufgehört wird nur dort, wo im Original wirklich keine Hi-Hat ist (mindestens ein Takt ohne
 Hi-Hat in Trennung UND KI). Timing: Raster des Songs, jeder Schlag rastet auf einen echten Original-Anschlag ein,
 wenn einer in der Nähe liegt.
+3. Dez 2026 (Inhaber, Hörtest Lion Vibration „sehr gut“): Stil wird nach den SCHLÄGEN erkannt (Lage + Betonung,
+gemessen im ganzen Schlagzeug), nicht nach dem Klang der getrennten KI-Spur; tempo-unabhängig (halbes/normales/
+doppeltes Raster, Vorschlag in ms); Lage jedes Schlags vom Schlagzeuger, Klang + Betonung aus dem Stil; Hi-Hat spielt
+durch – Stopp nur im Fill, bei Song-Stille und für den einen Schlag auf einem Becken. Einstieg: ausfuehren_d().
 Aufruf: hh_stil.py SCHLAGZEUG.wav TEILE_ORDNER KI_PLAN.json KIT_ORDNER ZIEL.wav [BERICHT.json]"""
 import json
 import os
@@ -71,7 +75,8 @@ def vorlagen(muster):
         V[name] = dict(H=np.clip(H / n, 0, 1), O=np.clip(O / n, 0, 1), G=np.clip(G / n, 0, 1),
                        P={k: float(np.median(v)) for k, v in P.items()},
                        A={k: max(set(v), key=v.count) for k, v in A.items()},
-                       F={k: float(np.median(v)) for k, v in F.items()})
+                       F={k: float(np.median(v)) for k, v in F.items()},
+                       PS={k: float(np.std(v)) for k, v in P.items()})
     return V
 
 
@@ -93,7 +98,7 @@ def _raster(D, H, kick):
     return bt
 
 
-def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=print):
+def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=print, faktor=1.0, nur_kosten=False):
     ber = {}
     D = _mono(drums_wav); N = len(D)
     H = _mono(os.path.join(teile_dir, 'hihat.flac'), N)
@@ -136,6 +141,23 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
     bt = _raster(D, H, kick)
     if len(bt) < 8:
         raise RuntimeError('zu wenige Viertel erkannt')
+    # C: Raster bis zum Song-Anfang und -Ende verlängern (sonst fehlt die Hi-Hat vor dem ersten erkannten Beat)
+    _qm = float(np.median(np.diff(bt)))
+    vor = []
+    while bt[0] - _qm * (len(vor) + 1) > -_qm:
+        vor.insert(0, bt[0] - _qm * (len(vor) + 1))
+    nach = []
+    while bt[-1] + _qm * (len(nach) + 1) < N + _qm:
+        nach.append(bt[-1] + _qm * (len(nach) + 1))
+    bt = np.concatenate([np.array(sorted(vor)), bt, np.array(nach)])
+    ber['raster_verlaengert'] = [len(vor), len(nach)]
+    # D: der Stil kann im Song halb so schnell oder doppelt so schnell liegen wie die erkannten Viertel
+    #   (z. B. „tschi-ki“ auf jedem Achtel statt jedem Viertel) – das Raster wird dafür umgerechnet
+    if faktor == 2.0:
+        bt = np.sort(np.concatenate([bt, (bt[:-1] + bt[1:]) / 2]))
+    elif faktor in (0.5, -0.5):
+        bt = bt[(0 if faktor > 0 else 1)::2]
+    ber['raster_faktor'] = faktor
     q = np.diff(bt)
     # Raster genau auf die Hi-Hat legen: der Drummer spielt oft etwas vor/hinter der Kick – die Lage der Schläge auf
     # Zählzeit und Achtel bestimmt die Verschiebung (sonst landen 16tel zwischen gerade und Triole)
@@ -155,6 +177,8 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         if i < 0 or i >= nb:
             continue
         ph = (o - bt[i]) / q[i]; sl = int(round(ph * SLOTS))
+        if ph >= 0.93 and i + 1 < nb:                    # D: Schlag knapp vor dem Viertel gehört zum Viertel (früh gespielt)
+            i += 1; ph = (o - bt[i]) / q[i]; sl = 0
         if sl == SLOTS:
             i += 1; sl = 0
             if i >= nb:
@@ -164,8 +188,33 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         S[i, sl] = 1; TR[(i, sl)] = int(o)
         if offen(o):
             Oo[i, sl] = 1
-    V = vorlagen(json.load(open(muster_json)))
+    _M = json.load(open(muster_json))
+    V = vorlagen(_M)
     namen = list(V)
+    # D: Vorschlag (leiser Schlag ≤ 0,3 Viertel vor einem ≥ 6 dB lauteren) liegt in ms fest, nicht im Tempo –
+    # er wird für dieses Song-Raster neu gesetzt (gleicher ms-Abstand vor seinem Hauptschlag)
+    _bl = float(np.median(q)) / SR
+    for nm in namen:
+        bpm_ = _M[nm]['bpm']; Vn = V[nm]
+        ks = sorted(Vn['A'], key=lambda k: k[0] + Vn['F'][k])
+        neu = {}
+        for j_, k in enumerate(ks):
+            n_k = ks[(j_ + 1) % len(ks)]
+            pos, npos = k[0] + Vn['F'][k], n_k[0] + Vn['F'][n_k] + (4 if j_ + 1 == len(ks) else 0)
+            gap = npos - pos
+            if 0 < gap <= 0.3 and Vn['P'][k] <= Vn['P'][n_k] - 6:
+                ms = gap * 60.0 / bpm_
+                p2 = (npos - ms / _bl) % 4
+                bb2 = int(np.floor(p2 + 1e-6)); fr2 = p2 - bb2; sl2 = int(round(fr2 * SLOTS)) % SLOTS
+                neu[k] = (bb2 % 4, sl2, fr2)
+        for k, (bb2, sl2, fr2) in neu.items():
+            for d_ in ('A', 'P', 'F'):
+                v_ = Vn[d_].pop(k)
+                Vn[d_][(bb2, sl2)] = fr2 if d_ == 'F' else v_
+            for d_ in ('G', 'H', 'O'):
+                g_ = Vn[d_][k]; Vn[d_][k] = 0; Vn[d_][bb2, sl2] = max(Vn[d_][bb2, sl2], g_)
+            if 'PS' in Vn:
+                Vn['PS'][(bb2, sl2)] = Vn['PS'].pop(k, 1.0)
 
     # Vergleich Schlag für Schlag (nicht Kästchen für Kästchen): je Viertel die Stellen der Song-Schläge gegen die
     # Stellen des Stils. Ein Song-Schlag, den der Stil nicht hat, kostet 1; ein Stil-Schlag, den der Song nicht hat,
@@ -174,10 +223,12 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         evs = []
         for (bb, sl), art in V[nm]['A'].items():
             if V[nm]['G'][bb, sl] >= 0.5:
-                evs.append((bb, V[nm]['F'][(bb, sl)] % 1.0, V[nm]['P'][(bb, sl)], art in OFFEN))
+                evs.append((bb, V[nm]['F'][(bb, sl)], V[nm]['P'][(bb, sl)], art in OFFEN))
         V[nm]['ev'] = evs
     # Lautstärke je Song-Schlag (Hi-Hat-Spur), bezogen auf die lauten Schläge des Songs → Betonung vergleichen
-    _lv = {k_: 20 * np.log10(np.abs(H[int(o):int(o) + 1500]).max() + 1e-9) for k_, o in TR.items()}
+    import scipy.signal as _sg
+    _bh, _ah = _sg.butter(4, 6000 / (SR / 2), 'high'); _Dh = _sg.lfilter(_bh, _ah, D)   # D: Betonung im ganzen Schlagzeug
+    _lv = {k_: 20 * np.log10(np.abs(_Dh[int(o):int(o) + 700]).max() + 1e-9) for k_, o in TR.items()}
     _l90 = float(np.percentile(list(_lv.values()), 90)) if _lv else 0.0
     SE = {}
     for (i, sl), o in TR.items():
@@ -193,12 +244,12 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
             frei = [True] * len(sev)
             for _, fr, lv, op in tev:
                 j = min(range(len(sev)), key=lambda x: abs(sev[x][0] - fr), default=None)
-                if j is not None and frei[j] and abs(sev[j][0] - fr) <= TOL:
+                tol_ = max(TOL, 0.07 * SR / q[min(i, len(q) - 1)])   # D: Vorschlag liegt in ms fest, nicht im Tempo
+                if j is not None and frei[j] and abs(sev[j][0] - fr) <= tol_:
                     frei[j] = False
-                    c += 3 * abs(sev[j][0] - fr)             # genaue Lage: gerade 16tel ≠ Swing ≠ Triole
-                    c += min(0.3, 0.025 * abs(sev[j][2] - lv))  # Betonung (laut/leise) wie im Stil
-                    if sev[j][1] != op:
-                        c += 0.3
+                    # genaue Lage in Zeit (nicht in Viertel-Anteil → tempo-unabhängig), Klang offen/zu zählt nicht
+                    c += 3 * abs(sev[j][0] - fr) * (q[min(i, len(q) - 1)] / SR) / 0.8
+                    c += min(1.0, 0.08 * abs(sev[j][2] - lv))   # Betonung laut/leise (im ganzen Schlagzeug gemessen)
                 else:
                     c += 0.6 if lv > -10 else 0.35
             c += sum(frei)
@@ -217,6 +268,9 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         DM[nm] = np.array(dd); RM[nm] = np.array(rr)
     # Haupt-Stil = bester über den ganzen Song (ein Song hat meist 1–2 Stile; einzelne Takte entscheiden nicht)
     summe = {nm: float(DM[nm][aktiv].sum()) for nm in namen}
+    _n_song = max(1, int(sum(S[k:k + 4].sum() for k, a_ in zip(takte, aktiv) if a_)))
+    if nur_kosten:
+        return {nm: v / _n_song for nm, v in summe.items()}
     haupt = min(summe, key=summe.get)
     ber['abstand_je_stil'] = {k: round(v, 1) for k, v in sorted(summe.items(), key=lambda x: x[1])[:6]}
     nm_ = [haupt if a_ else None for a_ in aktiv]
@@ -260,8 +314,41 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
     for j in range(1, len(nm_) - 1):
         if nm_[j] is None and nm_[j - 1] and nm_[j + 1] and S[takte[j]:takte[j] + 4].sum() >= 1:
             nm_[j] = nm_[j - 1]
+    # C (Gefühl des Schlagzeugers): je Stil-Schlag die typische Lage der echten Song-Schläge an dieser Stelle (Median,
+    # höchstens 1/6 Viertel vom Stil entfernt) – der Stil bestimmt Klang und Betonung, der Schlagzeuger die Lage
+    _song_ph = {}
+    for i_, lst in SE.items():
+        for ph_, _, _ in lst:
+            _song_ph.setdefault(i_, []).append(ph_)
+    LAGE = {}
+    for k, n_ in zip(takte, nm_):
+        if not n_:
+            continue
+        r = rot.get(n_, 0)
+        for b_ in range(4):
+            i = k + b_; tb = (b_ + r) % 4
+            for (bb, sl), art in V[n_]['A'].items():
+                if bb != tb or V[n_]['G'][bb, sl] < 0.5:
+                    continue
+                fr = V[n_]['F'][(bb, sl)]
+                ps_ = _song_ph.get(i, [])
+                if ps_:                                      # nur der nächste Song-Schlag zählt
+                    d_ = min((p_ - fr for p_ in ps_), key=abs)
+                    if abs(d_) <= 1 / 8:
+                        LAGE.setdefault((n_, bb, sl), []).append(d_)
+    LAGE = {k: float(np.median(v)) for k, v in LAGE.items() if len(v) >= 4}
+    ber['lage_vom_schlagzeuger_ms'] = {f"{k[1]}.{k[2]}": round(v * float(np.median(q)) / SR * 1000, 1) for k, v in LAGE.items() if k[0] == haupt}
     # spielen
     kl = {a: [_klang(kit_dir, n) for n in v] for a, v in KLAENGE.items()}
+    # B (Gefühl): je Stelle der typische Pegel der echten Song-Anschläge – ein Schlag, der im Song lauter/leiser ist
+    # als sonst an dieser Stelle, wird auch hier lauter/leiser (70 %, höchstens ±4 dB); Schläge ohne Original
+    # bekommen die natürliche Streuung der eigenen Stil-Aufnahme (höchstens ±1,5 dB)
+    _sl_med = {}
+    for (i_, sl_), v_ in _lv.items():
+        _sl_med.setdefault(sl_, []).append(v_)
+    _sl_med = {k_: float(np.median(v_)) for k_, v_ in _sl_med.items()}
+    _rng = np.random.default_rng(7)
+    _benutzt = set()
     y = np.zeros((N + 2 * SR, 2)); ev_out = []
     for k, n_ in zip(takte, nm_):
         if not n_:
@@ -276,11 +363,104 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
                 key = (tb, sl)
                 if key not in Vn['A'] or Vn['G'][key] < 0.5:      # nur Schläge, die der Stil in jedem Takt spielt
                     continue
-                t = bt[i] + (Vn['F'][key] % 1.0) * q[i]
-                if (i, sl) in TR and abs(TR[(i, sl)] - t) < .03 * SR:
-                    t = TR[(i, sl)]                     # auf den echten Anschlag einrasten (Spielgefühl)
-                ev_out.append((int(t), Vn['P'][key], Vn['A'][key]))
+                t = bt[i] + (Vn['F'][key] + LAGE.get((n_, tb, sl), 0.0)) * q[i]
+                db = Vn['P'][key]
+                # auf den echten Anschlag einrasten (Spielgefühl): nächster Song-Schlag in diesem Viertel, höchstens
+                # 1/8 Viertel entfernt (bei 72 BPM ≈ 100 ms), jeder echte Anschlag nur einmal
+                kand = [(abs(o_ - t), s_) for (i2, s_), o_ in TR.items() if i2 == i and (i2, s_) not in _benutzt]
+                if kand:
+                    dd_, s_ = min(kand)
+                    if dd_ <= q[i] / 8:
+                        _benutzt.add((i, s_)); t = TR[(i, s_)]
+                        db += float(np.clip(0.7 * (_lv[(i, s_)] - _sl_med.get(s_, _lv[(i, s_)])), -4, 4))
+                    else:
+                        db += float(np.clip(_rng.normal(0, 1.0), -1.5, 1.5))
+                else:
+                    db += float(np.clip(_rng.normal(0, 1.0), -1.5, 1.5))
+                ev_out.append((int(t), db, Vn['A'][key]))
     ev_out.sort()
+    # C: zwei Stil-Schläge auf demselben Anschlag (≤ 30 ms) → nur einer (der lautere), sonst klingt es doppelt
+    _d = []
+    for e_ in ev_out:
+        if _d and e_[0] - _d[-1][0] <= .03 * SR:
+            if e_[1] > _d[-1][1]:
+                _d[-1] = e_
+            continue
+        _d.append(e_)
+    ber['doppelt_raus'] = len(ev_out) - len(_d); ev_out = _d
+    # C: Stelle im Takt, die der Schlagzeuger (fast) jeden Takt spielt, der Stil aber nicht → dazu (Klang „zu“ des
+    # Stils, Pegel aus dem Song); Stelle, die der Stil spielt, der Schlagzeuger aber (fast) nie → weg.
+    # Gezählt je Lage im Takt (Viertel 0–3 + 12tel-Stelle), nur in Takten mit Hi-Hat. Gilt für jeden Song gleich.
+    _ton = np.array([e_[0] for e_ in ev_out], float)
+    _tak_von = {}
+    for k, n_ in zip(takte, nm_):
+        for b_ in range(4):
+            _tak_von[k + b_] = (k, n_)
+    def _pos(o):
+        i = int(np.searchsorted(bt, o) - 1)
+        if i < 0 or i >= nb or i not in _tak_von or not _tak_von[i][1]:
+            return None
+        return (i - _tak_von[i][0], int(round((o - bt[i]) / q[i] * SLOTS)) % SLOTS)
+    n_aktiv = max(1, sum(1 for n_ in nm_ if n_))
+    fehlt = {}
+    for o in TR.values():
+        if len(_ton) and np.min(np.abs(_ton - o)) <= .03 * SR:
+            continue
+        p_ = _pos(o)
+        if p_:
+            fehlt.setdefault(p_, []).append(o)
+    dazu = 0
+    for p_, os_ in fehlt.items():
+        if len(os_) >= 0.5 * n_aktiv:
+            for o in os_:
+                i = int(np.searchsorted(bt, o) - 1); sl_ = int(round((o - bt[i]) / q[i] * SLOTS)) % SLOTS
+                lv = _lv.get((i, sl_), _l90 - 6)
+                ev_out.append((int(o), float(np.clip(lv - _l90, -20, 0)), 'zu')); dazu += 1
+    _song = np.array(sorted(TR.values()), float)
+    nie = {}
+    for j_, e_ in enumerate(ev_out):
+        p_ = _pos(e_[0])
+        if p_:
+            ok_ = len(_song) and np.min(np.abs(_song - e_[0])) <= .04 * SR
+            nie.setdefault(p_, []).append((j_, ok_))
+    weg = set()
+    for p_, lst in nie.items():
+        if len(lst) >= 0.5 * n_aktiv and sum(ok_ for _, ok_ in lst) <= 0.2 * len(lst):
+            weg |= {j_ for j_, ok_ in lst if not ok_}
+    ev_out = sorted(e_ for j_, e_ in enumerate(ev_out) if j_ not in weg)
+    ber['stellen_dazu'] = dazu; ber['stellen_weg'] = len(weg)
+    # E (Inhaber 3. Dez): ein Schlagzeuger stoppt die Hi-Hat NICHT zwischendurch – nur
+    #   a) im Fill: Toms oder ≥ 2 Snare-Schläge im Viertel (beide Hände an den Trommeln) → nur echte Hi-Hat-Anschläge
+    #   b) bei Song-Stille: ganzes Schlagzeug im Viertel ≥ 25 dB leiser als sonst → keine Hi-Hat
+    #   c) Becken-Schlag: nur der eine Hi-Hat-Schlag auf dem Becken (≤ 40 ms) fällt weg, danach weiter
+    _ad = plan.get('adtof') or {}
+    def _je_viertel(lst):
+        c = {}
+        for t_ in lst or []:
+            i_ = int(np.searchsorted(bt, t_ * SR) - 1)
+            if 0 <= i_ < nb:
+                c[i_] = c.get(i_, 0) + 1
+        return c
+    _toms, _snare = _je_viertel(_ad.get('toms')), _je_viertel(_ad.get('snare'))
+    fill = {i_ for i_ in range(nb) if _toms.get(i_, 0) >= 1 or _snare.get(i_, 0) >= 2}
+    _rD = np.array([np.sqrt(np.mean(D[int(bt[i_]):max(int(bt[i_]) + 1, int(bt[i_ + 1]))] ** 2)) + 1e-9 for i_ in range(nb)])
+    _medD = float(np.median(_rD[_rD > 1e-6])) if np.any(_rD > 1e-6) else 1.0
+    stille = {i_ for i_ in range(nb) if 20 * np.log10(_rD[i_] / _medD) < -25}
+    _becken = np.array(sorted(t_ * SR for t_ in (_ad.get('becken') or [])))
+    _echt = set(int(o) for o in TR.values())
+    vorher = len(ev_out); neu_ = []; w_f = w_s = w_b = 0
+    for e_ in ev_out:
+        i_ = int(np.searchsorted(bt, e_[0]) - 1)
+        if i_ in stille:
+            w_s += 1; continue
+        if i_ in fill and int(e_[0]) not in _echt:
+            w_f += 1; continue
+        if len(_becken) and np.min(np.abs(_becken - e_[0])) <= .04 * SR and int(e_[0]) not in _echt:
+            w_b += 1; continue
+        neu_.append(e_)
+    ev_out = neu_
+    ber['stopp'] = {'fill_viertel': len(fill), 'stille_viertel': len(stille), 'weg_fill': w_f, 'weg_stille': w_s,
+                    'weg_becken': w_b}
     zl = {}
     for j, (s, db, art) in enumerate(ev_out):
         pool = kl[art]; x = pool[zl.get(art, 0) % len(pool)] * 10 ** ((db - 6) / 20); zl[art] = zl.get(art, 0) + 1
@@ -302,13 +482,31 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
     return ber
 
 
+def ausfuehren_d(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=print):
+    """D: Stil nach Schlägen erkennen, bei halbem, normalem und doppeltem Raster – das beste Raster gewinnt."""
+    best = None; alle = {}
+    for f in (1.0, 2.0, 0.5, -0.5):
+        try:
+            k = ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=lambda *a: None,
+                           faktor=f, nur_kosten=True)
+        except Exception:  # noqa: BLE001
+            continue
+        nm = min(k, key=k.get); alle[f] = (nm, round(k[nm], 3), sorted(k.items(), key=lambda x: x[1])[:4])
+        if best is None or k[nm] < best[1]:
+            best = (f, k[nm], nm)
+    ber = ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=melde, faktor=best[0])
+    ber['raster_vergleich'] = {str(f): [v[0], v[1]] for f, v in alle.items()}
+    ber['raster_kandidaten'] = {str(f): [(n, round(c, 3)) for n, c in v[2]] for f, v in alle.items()}
+    return ber
+
+
 if __name__ == '__main__':
     a = sys.argv[1:]
     hier = os.path.dirname(os.path.abspath(__file__))
     if hier not in sys.path:
         sys.path.insert(0, hier)
     # a: SCHLAGZEUG TEILE KI_PLAN KIT_ORDNER(mit HiHat_Stile_Muster.json) ZIEL.wav [BERICHT.json]
-    b = ausfuehren(a[0], a[1], a[2], os.path.join(a[3], 'HiHat_Stile_Muster.json'), a[3], a[4])
+    b = ausfuehren_d(a[0], a[1], a[2], os.path.join(a[3], 'HiHat_Stile_Muster.json'), a[3], a[4])
     b.pop('_events', None)
     if len(a) > 5:
         json.dump(b, open(a[5], 'w'), ensure_ascii=False, indent=1)

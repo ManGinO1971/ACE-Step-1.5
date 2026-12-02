@@ -8,7 +8,9 @@ ganzen Song → nur was die KI hört, wird gespielt, Schläge die die Trennung v
 Aufruf: kit_paket.py SCHLAGZEUG.wav TEILE_ORDNER KIT_ORDNER ZIEL   (Umgebung: KI_PLAN=plan.json, LAUT_SONG=song)
 Schreibt ZIEL/spuren/*.wav, ZIEL/gespielt.json (fürs MIDI), ZIEL/bericht.json."""
 import sys, os, json, glob
-import numpy as np, soundfile as sf, librosa, pyloudnorm as pyln, scipy.signal as sg
+import numpy as np, soundfile as sf, librosa, scipy.signal as sg
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lautheit_bs1770 as pyln   # 2. Dez 2026: eigene LUFS-Messung statt pyloudnorm (fehlte in der App → Absturz)
 from scipy.ndimage import maximum_filter1d, minimum_filter1d, uniform_filter1d
 
 SR = 44100
@@ -135,15 +137,26 @@ def stimmen(d, hz_ziel):
 
 
 # ================================================= Kick: EINE Kick, nur die Lautstärke folgt dem Original
-KH = schlaege(M['kick'], 30)
-if KI is not None:
-    KH = [h for h in KH if ki('kick', h[0])]
-kmed = np.median([l for _, l in KH] or [0])
-KICK = klang('Kick_tief_rund_220ms_AI_3001-1.wav')
-for j, (p, lv) in enumerate(KH):
-    legen('01_Kick', KICK, anschlag(M['kick'], p), -1.1 + leben(lv, kmed, 1.0, 12), KH[j + 1][0] if j + 1 < len(KH) else None, 'kick', p)
-kp = np.array([p for p, _ in KH])
-ber['kick'] = dict(klang=KICK['name'], schlaege=len(KH))
+# 3. Dez 2026 (Inhaber): immer Kick_tief_rund_220ms_AI_3001-1; mehrere Schläge kurz hintereinander → die folgenden
+# mit Kick_tief_dunkel_215ms_AI_3001-2; Lautstärke je Schlag maßvoll wie im Original (±3 dB, aus dem ganzen
+# Schlagzeug), kein EQ an die KI-Spur, Timing-Selbstprüfung (kick_neu.py)
+if KI is not None and len(KI['kick']):
+    import kick_neu
+    _tmp_, _bt_ = librosa.beat.beat_track(y=O.mean(1), sr=SR, units='samples', start_bpm=80)
+    _vs_ = float(np.median(np.diff(_bt_))) / SR if len(_bt_) > 4 else 0.75
+    _ky, _kg, ber['kick'] = kick_neu.spur(O.mean(1), [p / SR for p in KI['kick']], _vs_, kit_dir, N)
+    SP['01_Kick'] = _ky
+    for _an, _g, _nm in _kg:
+        GESP.append(('01_Kick', int(_an), float(_g), _nm, None))
+    kp = np.array([a_ for a_, _, _ in _kg])
+else:
+    KH = schlaege(M['kick'], 30)
+    kmed = np.median([l for _, l in KH] or [0])
+    KICK = klang('Kick_tief_rund_220ms_AI_3001-1.wav')
+    for j, (p, lv) in enumerate(KH):
+        legen('01_Kick', KICK, anschlag(M['kick'], p), -1.1 + leben(lv, kmed, 1.0, 12), KH[j + 1][0] if j + 1 < len(KH) else None, 'kick', p)
+    kp = np.array([p for p, _ in KH])
+    ber['kick'] = dict(klang=KICK['name'], schlaege=len(KH))
 
 # Takt: Viertel aus der Beat-Erkennung der ganzen Spur, Kick als Bezug
 tempo, bt = librosa.beat.beat_track(y=O.mean(1), sr=SR, units='samples', start_bpm=80)
@@ -423,7 +436,7 @@ def spektrum(x, orte):
     return S
 f8 = np.fft.rfftfreq(8192, 1 / SR); eqb = {}
 for sp, lst in ORT.items():
-    if sp == '01_Kick' and False:
+    if sp == '01_Kick':                  # 3. Dez 2026: Kick bleibt wie aufgenommen (kein EQ an die KI-Spur)
         continue
     src = lst[0][0]; orte = [p for _, p in lst]
     So = spektrum(M[src], orte); Sn = spektrum(SP[sp].mean(1), orte)
@@ -449,42 +462,25 @@ if os.environ.get('EXTERN_KICK') and ('06_HiHat' in SP or '11_Becken' in SP or o
             SP[_s] = SP[_s] * _f
     ber['extern_faktor_db'] = round(float(20 * np.log10(_f + 1e-12)), 1)
 
-# ================================================= Lautstärke je Element: Original-Verhältnis zur Kick + Grundmischung
-GM = {'06_HiHat': -4.1, '02_Snare': -2.2, '03_Snare_hoch': -2.2, '04_Rim': -2.2, '06_HiHat_zu': -4.1, '07_HiHat_halboffen': -4.1, '05_Toms': 3.0, '11_Crash': 1.7, '12_China': 1.7, '13_Splash': 1.7}
-QU = {'06_HiHat': 'hihat', '02_Snare': 'snare', '03_Snare_hoch': 'snare', '04_Rim': 'snare', '06_HiHat_zu': 'hihat', '07_HiHat_halboffen': 'hihat', '05_Toms': 'toms', '11_Crash': 'becken', '12_China': 'becken', '13_Splash': 'becken'}
-if os.environ.get('EXTERN_TOMS'):
-    QU.pop('05_Toms')                    # Toms der bewährten Methode: Verhältnis zur Kick bleibt wie dort
-def ms(x): return np.mean(x ** 2) + 1e-20
-gruppen = {}
-for sp in SP:
-    if sp in QU:
-        gruppen.setdefault(QU[sp], []).append(sp)
-k_o, k_n = ms(M['kick']), ms(SP['01_Kick'].mean(1)); kor = {}
-for src, sps in gruppen.items():
-    n_ = sum(SP[s].mean(1) for s in sps)
-    soll = 10 * np.log10(ms(M[src]) / k_o) + GM[sps[0]]; ist = 10 * np.log10(ms(n_) / k_n)
-    g = float(np.clip(soll - ist, -30 if sps == ['06_HiHat'] else -12, 30 if sps == ['06_HiHat'] else 12)); kor[src] = round(g, 1)   # Hi-Hat der bewährten Methode ist oft sehr leise
-    for s in sps:
-        SP[s] *= 10 ** (g / 20)
-ber['element_lautstaerke_korrektur_db'] = kor
-
-mix = sum(SP.values()); meter = pyln.Meter(SR)
-lo = meter.integrated_loudness(O)
-if os.environ.get('LAUT_SONG'):        # 2. Dez 2026: so laut wie der ganze Original-Song (nicht die leisere getrennte Spur)
-    lo = meter.integrated_loudness(lese(os.environ['LAUT_SONG']))
-roh = mix; g = 10 ** ((lo - meter.integrated_loudness(roh)) / 20)
-for _ in range(10):                    # Begrenzer nimmt Spitzen weg → nachregeln, bis die Lautheit stimmt
-    mix = roh * g
-    gr_ = np.minimum(1, 0.98 / (np.abs(mix).max(1) + 1e-9)); gr_ = uniform_filter1d(minimum_filter1d(gr_, 441), 441)
-    mix = np.clip(mix * gr_[:, None], -.99, .99)
-    d_ = lo - meter.integrated_loudness(mix)
-    if abs(d_) < .3:
-        break
-    g *= 10 ** (d_ / 20)
-ber['lautheit'] = dict(original_lufs=round(lo, 1), neu_lufs=round(meter.integrated_loudness(mix), 1))
+# ================================================= Lautstärke: feste Studio-Mischung + Kontrolle (3. Dez 2026, Inhaber)
+# Wie eine professionelle Studio-Aufnahme akustischer Drums, fertig zum Mischen/Mastern: feste Lautstärken der
+# Elemente zueinander (unabhängig von der getrennten KI-Spur und vom Song), kein Begrenzer, Spitze −3 dBFS;
+# am Ende jedes Element im fertigen Ergebnis nachmessen und nachregeln (studio_mischung.py).
+import studio_mischung
+def _gruppe(sp):
+    if sp.startswith('01_'): return 'kick'
+    if sp.startswith('02_'): return 'snare'
+    if sp.startswith('03_'): return 'snare_hoch'
+    if sp.startswith('04_'): return 'rim'
+    if sp.startswith('05_'): return 'toms'
+    if sp[:3] in ('06_', '07_', '08_', '09_', '10_'): return 'hihat'
+    return 'becken'
+mix, _fertig, _bm = studio_mischung.aufnahme(SP, {k: _gruppe(k) for k in SP})
+ber['element_lautstaerke_korrektur_db'] = {g: v['geaendert_db'] for g, v in _bm['mischung'].items()}
+ber['lautheit'] = dict(art=_bm['art'], kontrolle=_bm['kontrolle'], kontrolle_ok=_bm['kontrolle_ok'])
 sf.write(os.path.join(ziel, 'spuren', '00_Schlagzeug_komplett.wav'), mix, SR, subtype='PCM_24')
-for k, v in SP.items():
-    sf.write(os.path.join(ziel, 'spuren', k + '.wav'), np.clip(v * g * gr_[:, None], -.99, .99), SR, subtype='PCM_24')
+for k, v in _fertig.items():
+    sf.write(os.path.join(ziel, 'spuren', k + '.wav'), v, SR, subtype='PCM_24')
 json.dump(ber, open(os.path.join(ziel, 'bericht.json'), 'w'), ensure_ascii=False, indent=1)
 json.dump(GESP, open(os.path.join(ziel, 'gespielt.json'), 'w'))
 print(json.dumps(ber, ensure_ascii=False, indent=1))
