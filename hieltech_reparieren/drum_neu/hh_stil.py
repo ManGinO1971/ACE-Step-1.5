@@ -98,6 +98,48 @@ def _raster(D, H, kick):
     return bt
 
 
+def _anschlag_ausrichten(D, ev, N, fenster_ms=25):
+    """Hi-Hat-Schläge an den echten Anschlag in den Höhen des Schlagzeugs legen (Timing-Selbstprüfung)."""
+    import scipy.signal as _sg
+    if not ev:
+        return ev, {'ausgerichtet': 0}
+    b_, a_ = _sg.butter(4, [7000 / (SR / 2), min(16000, SR / 2 - 100) / (SR / 2)], 'band')
+    hb = _sg.filtfilt(b_, a_, D)
+    w = int(.002 * SR)
+    e = np.sqrt(np.convolve(hb ** 2, np.ones(w) / w, 'same')) + 1e-9
+    le = 20 * np.log10(e)
+    st = np.zeros_like(le); st[1:] = np.diff(le) * (SR / 1000)          # Anstieg in dB je ms
+    st = np.convolve(st, np.ones(int(.001 * SR)) / int(.001 * SR), 'same')
+    fw = int(fenster_ms / 1000 * SR)
+    pegel = np.percentile(le, 90)
+    neu, vers, ohne = [], [], []
+    for j, (s_, d_, a2) in enumerate(ev):
+        lo, hi = max(1, s_ - fw), min(N - 1, s_ + fw)
+        if hi - lo < 10:
+            ohne.append(j); neu.append((s_, d_, a2)); continue
+        k = lo + int(np.argmax(st[lo:hi]))
+        # klarer Anschlag: steiler Anstieg und danach hörbar (nicht tiefer als 30 dB unter den lauten Hi-Hat-Stellen)
+        if st[k] > 0.8 and le[min(N - 1, k + int(.003 * SR))] > pegel - 30:
+            vers.append(k - s_); neu.append((int(k), d_, a2))
+        else:
+            ohne.append(j); neu.append((s_, d_, a2))
+    med = int(np.median(vers)) if vers else 0
+    for j in ohne:                                                     # ohne klaren Anschlag: typischer Versatz
+        s_, d_, a2 = neu[j]; neu[j] = (int(np.clip(s_ + med, 0, N - 1)), d_, a2)
+    neu.sort()
+    d2 = [neu[0]]
+    for x in neu[1:]:                                                  # zwei Schläge auf einem Anschlag → einer
+        if x[0] - d2[-1][0] <= int(.02 * SR):
+            if x[1] > d2[-1][1]:
+                d2[-1] = x
+            continue
+        d2.append(x)
+    v = np.array(vers) / SR * 1000 if vers else np.array([0.0])
+    return d2, {'ausgerichtet': len(vers), 'ohne_klaren_anschlag': len(ohne), 'typischer_versatz_ms': round(med / SR * 1000, 1),
+                'versatz_ms_10_90': [round(float(np.percentile(v, 10)), 1), round(float(np.percentile(v, 90)), 1)],
+                'zusammengelegt': len(neu) - len(d2)}
+
+
 def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=print, faktor=1.0, nur_kosten=False):
     ber = {}
     D = _mono(drums_wav); N = len(D)
@@ -470,6 +512,11 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
     ev_out = sorted((int(s_), float(d_) if np.isfinite(d_) else -20.0, a_) for s_, d_, a_ in ev_out
                     if 0 <= int(s_) < N and a_ in kl)
     ber['ausserhalb_verworfen'] = _vor_n - len(ev_out)
+    # 3. Dez 2026 (Inhaber: Hi-Hat-Timing muss mit Kick/Rim zusammen klingen): TIMING-SELBSTPRÜFUNG wie bei der Kick.
+    # Jeder Hi-Hat-Schlag wird an den echten Anschlag in den Höhen (7–16 kHz) des Schlagzeugs gelegt (±25 ms, steilster
+    # Anstieg). Ohne klaren Anschlag wird der typische Versatz der übrigen Schläge ausgeglichen. So liegt die Hi-Hat
+    # dort, wo der Schlagzeuger sie gespielt hat – und damit genau mit Kick und Rim zusammen. Gilt für jeden Song.
+    ev_out, ber['timing_hihat'] = _anschlag_ausrichten(D, ev_out, N)
     zl = {}
     for j, (s, db, art) in enumerate(ev_out):
         pool = kl[art]; x = pool[zl.get(art, 0) % len(pool)] * 10 ** ((db - 6) / 20); zl[art] = zl.get(art, 0) + 1
