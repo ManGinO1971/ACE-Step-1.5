@@ -570,7 +570,13 @@ def neu_spielen(eingabe, teile_dir, ziel, hh_ref=None, weg=None, nur=None, rimsh
             if bh:
                 bh = [h for h in bh if h["pegel"] > max(q["pegel"] for q in bh) - 25]
                 bh = _becken_uebersprechen(x, bh, karte, bericht)
+                _bh_vor = list(bh)
                 bh = _becken_echt(teile_dir, bh, bericht)
+                # 3. Dez 2026: mit KI-Plan entscheidet nur noch „KI hört ein Becken“ oder „klingt wie ein Becken aus“ –
+                # geprüft werden alle Kandidaten (auch die, die die Hi-Hat-/Lautstärke-Regeln oben aussortiert hätten)
+                if _ki_becken_zeiten() is not None:
+                    _alle = {h["einsatz"]: h for h in _bh_vor + bh}
+                    bh = _becken_ki(sorted(_alle.values(), key=lambda h: h["einsatz"]), bericht, eingabe)
             if schub_von:
                 for h in bh:
                     h["schub"] = schub_von(h["einsatz"])
@@ -583,6 +589,14 @@ def neu_spielen(eingabe, teile_dir, ziel, hh_ref=None, weg=None, nur=None, rimsh
                 bh = [bh[i] for i in behalten]; bn = [bn[i] for i in behalten]
                 if 0 < bn.count(51) < 8:
                     bn = [49 if n_ == 51 else n_ for n_ in bn]
+            # 3. Dez 2026: Ride nur mit Beweis – jeder Ride-Schlag muss von der KI als Becken gehört sein, und es braucht
+            # ein echtes Ride-Muster (≥ 8 bestätigte Schläge). Sonst ist es Crash (Ride ist im Reggae selten).
+            _ki_ok = [bool(h.get("ki_becken")) for h in bh]
+            if _ki_ok and any(h.get("ki_becken") is not None for h in bh):
+                bn = [49 if (n_ == 51 and not ok_) else n_ for n_, ok_ in zip(bn, _ki_ok)]
+                if 0 < bn.count(51) < 8:
+                    bn = [49 if n_ == 51 else n_ for n_ in bn]
+                bericht["becken_ride_mit_beweis"] = bn.count(51)
             if kr.BIB and bh:
                 # je Schlag der passendste Klang: Crash-Noten aus Crash/Splash/China, Ride-Noten aus Ride/Ride-Glocke
                 libs = {"crash": (kr.bib_pfade(("Crash", "Splash", "China")), (49, 57)),
@@ -721,6 +735,76 @@ def _becken_uebersprechen(xb, bh, karte, bericht):
     if len(gut) < len(bh):
         bericht["becken_uebersprechen_entfernt"] = len(bh) - len(gut)
     return gut
+
+
+def _ki_becken_zeiten():
+    """3. Dez 2026: Becken-Zeiten aus dem KI-Plan (ADTOF Spur + ganzer Song) oder None, wenn es keinen KI-Plan gibt."""
+    p = os.environ.get("HIELTECH_KI_PLAN_JSON")
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        return sorted(float(t) for t in (json.load(open(p)).get("adtof") or {}).get("becken", []))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _becken_ausklang_db(drums, t):
+    """Wie stark fällt das Schlagzeug in den Höhen (5–14 kHz) 0,3 s nach dem Anschlag ab? Echte Becken klingen lange
+    aus (wenige dB), Snare/Rim/Hi-Hat, die in die Becken-Spur gerutscht sind, fallen schnell (≥ 15 dB)."""
+    a0 = int(t * SR)
+    pk = drums[max(0, a0 - int(.01 * SR)):a0 + int(.06 * SR)]
+    na = drums[a0 + int(.25 * SR):a0 + int(.35 * SR)]
+    if not len(pk) or not len(na):
+        return -99.0
+    return float(20 * np.log10(np.sqrt(np.mean(na ** 2)) + 1e-9) - 20 * np.log10(np.sqrt(np.mean(pk ** 2)) + 1e-9))
+
+
+def _becken_ki(bh, bericht, eingabe=None):
+    """3. Dez 2026 (Inhaber: „Ride die ganze Zeit, im Original nicht da“): bei KI-Songs liefert die Trennung in der
+    Ride-/Crash-Spur viel Übersprechen (Hi-Hat, Shaker). Ein Becken wird nur gespielt, wenn die KI (ADTOF) dort ein Becken
+    hört (± 80 ms) – oder wenn es klar laut ist (höchstens 6 dB unter dem kräftigsten Becken des Songs), damit kein echter
+    Crash verloren geht, den die KI überhört. Ohne KI-Plan bleibt alles wie bisher. Gilt für jeden Song."""
+    K = _ki_becken_zeiten()
+    if K is None or not bh:
+        return bh
+    K = np.array(K)
+    oben = max(h["pegel"] for h in bh)
+    # Ausklang-Prüfung (3. Dez 2026, Jah people Teil 2): ohne KI-Bestätigung muss ein Becken auch wie ein Becken
+    # ausklingen – 0,3 s nach dem Anschlag höchstens 12 dB leiser in den Höhen der Schlagzeugspur
+    hoch = None
+    if eingabe and os.path.isfile(str(eingabe)):
+        try:
+            import scipy.signal as _sg
+            _x = d.lade(eingabe).mean(1)
+            _b, _a = _sg.butter(4, [5000 / (SR / 2), 14000 / (SR / 2)], "band")
+            hoch = _sg.filtfilt(_b, _a, _x)
+        except Exception:  # noqa: BLE001
+            hoch = None
+    gut, kurz = [], []
+    for h in bh:
+        t = h["einsatz"] / SR
+        nah = bool(len(K)) and float(np.min(np.abs(K - t))) <= 0.08
+        h["ki_becken"] = nah
+        if nah:
+            gut.append(h); continue
+        # ohne KI-Bestätigung: klingt es wie ein Becken aus? (nach 0,3 s höchstens 12 dB leiser, nicht lauter werdend –
+        # lauter werdend heißt: dort beginnt etwas anderes, kein Becken-Schlag)
+        ak = _becken_ausklang_db(hoch, t) if hoch is not None else (0.0 if h["pegel"] >= oben - 6 else -99.0)
+        if -12 <= ak <= 3:
+            gut.append(h); continue
+        kurz.append(round(t, 2))
+    # zwei Kandidaten auf einem Becken-Schlag (≤ 0,3 s) → einer (der kräftigere)
+    gut.sort(key=lambda h: h["einsatz"]); ein = []
+    for h in gut:
+        if ein and h["einsatz"] - ein[-1]["einsatz"] <= int(.3 * SR):
+            if h["pegel"] > ein[-1]["pegel"]:
+                ein[-1] = h
+            continue
+        ein.append(h)
+    bericht["becken_ki"] = {"ki_becken": len(K), "bestaetigt": sum(h["ki_becken"] for h in ein),
+                            "ohne_ki_mit_ausklang": sum(not h["ki_becken"] for h in ein),
+                            "gespielt": [round(h["einsatz"] / SR, 2) for h in ein], "entfernt_ohne_ausklang": kurz}
+    return ein
 
 
 def _becken_echt(teile_dir, bh, bericht):
@@ -1443,6 +1527,8 @@ def main():
             try:
                 import ki_plan as _kp
                 a.ki_plan = _kp.machen(a.eingabe, a.song, os.path.join(a.ziel, "ki"), melde=melde)
+                if a.ki_plan:
+                    os.environ["HIELTECH_KI_PLAN_JSON"] = a.ki_plan     # 3. Dez 2026: Becken nur, wo die KI eins hört
             except Exception as e:  # noqa: BLE001
                 melde(f"… KI-Plan übersprungen ({str(e)[:150]})")
         trommel_info = {}

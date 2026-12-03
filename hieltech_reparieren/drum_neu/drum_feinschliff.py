@@ -309,6 +309,13 @@ def becken(d, n, ber, norm_l=None):
         p = f"{PFAD['teile']}/{name}.flac"
         return sosfiltfilt(hp, lese(p, n, True)) if os.path.exists(p) else None
     CR, RI, HH = _sp("crash"), _sp("ride"), _sp("hihat")
+    _KI_B = None                                         # 3. Dez 2026: Becken-Zeiten aus dem KI-Plan (falls vorhanden)
+    _kp = os.environ.get("HIELTECH_KI_PLAN_JSON")
+    if _kp and os.path.isfile(_kp):
+        try:
+            _KI_B = [float(x) for x in (json.load(open(_kp)).get("adtof") or {}).get("becken", [])]
+        except Exception:  # noqa: BLE001
+            _KI_B = None
     spz = lambda v, t: 20 * np.log10(np.abs(v[int(t * SR):int(t * SR) + int(0.05 * SR)]).max() + 1e-9)
     for i in ob:
         t = i / SR
@@ -320,6 +327,9 @@ def becken(d, n, ber, norm_l=None):
                 continue
         a, nach = rms(t, t + 0.05), rms(t + 0.3, t + 0.4)
         if a > schwelle and nach > a - 8:
+            # 3. Dez 2026: mit KI-Plan nur ergänzen, wo die KI dort auch ein Becken hört (± 100 ms)
+            if _KI_B is not None and not (len(_KI_B) and min(abs(t - k) for k in _KI_B) <= 0.1):
+                continue
             neu.append(t)
     y = r.copy()
     if neu:
