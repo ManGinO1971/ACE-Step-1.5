@@ -48,7 +48,14 @@ def _klang(kit_dir, name):
     x = np.repeat(x, 2, 1) if x.shape[1] == 1 else x[:, :2]
     a = np.abs(x.mean(1)); st = max(0, int(np.argmax(a > a.max() * .1)) - 30)
     x = x[st:]
-    return x / (np.abs(x).max() + 1e-9)
+    x = x / (np.abs(x).max() + 1e-9)
+    # 3. Dez 2026: Hauptanschlag des Klangs (1-ms-Hülle erreicht 50 % ihrer Spitze). Manche Aufnahmen haben davor ein
+    # Vorgeräusch (z. B. Pedal: Fuß-Hi-Hat Nr0426-331.1 18 ms bis zum Anschlag) – gelegt wird der ANSCHLAG auf den
+    # Schlag, das Vorgeräusch klingt kurz davor (wie beim echten Schlagzeuger). Rückgabe: (Klang, Vorlauf in Proben)
+    w = max(1, int(.001 * SR))
+    e = np.sqrt(np.convolve(x.mean(1) ** 2, np.ones(w) / w, 'same'))
+    vor = int(np.argmax(e >= 0.5 * e.max())) if e.max() > 0 else 0
+    return x, min(vor, int(.04 * SR))
 
 
 def vorlagen(muster):
@@ -519,10 +526,14 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
     ev_out, ber['timing_hihat'] = _anschlag_ausrichten(D, ev_out, N)
     zl = {}
     for j, (s, db, art) in enumerate(ev_out):
-        pool = kl[art]; x = pool[zl.get(art, 0) % len(pool)] * 10 ** ((db - 6) / 20); zl[art] = zl.get(art, 0) + 1
+        pool = kl[art]; x, vor = pool[zl.get(art, 0) % len(pool)]; x = x * 10 ** ((db - 6) / 20)
+        zl[art] = zl.get(art, 0) + 1
         if art in OFFEN and j + 1 < len(ev_out):
-            n_ = ev_out[j + 1][0] - s + int(.01 * SR); x = x[:max(1, n_)].copy(); f_ = min(int(.012 * SR), len(x))
+            n_ = ev_out[j + 1][0] - s + vor + int(.01 * SR); x = x[:max(1, n_)].copy(); f_ = min(int(.012 * SR), len(x))
             x[-f_:] *= np.linspace(1, 0, f_)[:, None]
+        s = s - vor                                   # Anschlag des Klangs genau auf den Schlag (Vorgeräusch davor)
+        if s < 0:
+            x = x[-s:]; s = 0
         e = min(len(y), s + len(x))
         if e > s:
             y[s:e] += x[:e - s]
