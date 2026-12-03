@@ -1118,6 +1118,8 @@ def ki_kombi(eingabe, teile_dir, plan, song, ziel, out, sfs_gespielt, rimshot_no
             info["hihat"] = hb; info["hihat_stile"] = hb.get("stile_im_song")
         except Exception as e:  # noqa: BLE001 – Hi-Hat der bewährten Kette bleibt
             info["hihat"] = {"fehler": str(e)[:200], "genommen": "bewährte Methode"}
+            # 3. Dez 2026: nicht still zurückfallen – deutlich melden (App-Meldung + Bericht)
+            melde(f"⚠ Hi-Hat nach Stil fehlgeschlagen ({str(e)[:120]}) – bewährte Hi-Hat genommen")
         env = dict(os.environ, KI_PLAN=plan, EXTERN_HIHAT=hh_wav, EXTERN_BECKEN=alt["becken"], EXTERN_TOMS=alt["toms"],
                    EXTERN_KICK=alt["kick"])
         if song and os.path.isfile(song):

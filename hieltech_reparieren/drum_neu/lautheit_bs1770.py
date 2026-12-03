@@ -28,6 +28,8 @@ class Meter:
 
     def integrated_loudness(self, data):
         x = np.asarray(data, dtype=np.float64)
+        if x.size == 0:
+            return float("-inf")
         if x.ndim == 1:
             x = x[:, None]
         x = x[:, :5]

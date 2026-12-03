@@ -443,7 +443,10 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         return c
     _toms, _snare = _je_viertel(_ad.get('toms')), _je_viertel(_ad.get('snare'))
     fill = {i_ for i_ in range(nb) if _toms.get(i_, 0) >= 1 or _snare.get(i_, 0) >= 2}
-    _rD = np.array([np.sqrt(np.mean(D[int(bt[i_]):max(int(bt[i_]) + 1, int(bt[i_ + 1]))] ** 2)) + 1e-9 for i_ in range(nb)])
+    def _rms_viertel(i_):                               # 3. Dez: Viertel vor 0:00 / nach dem Ende sicher schneiden
+        a_ = int(np.clip(bt[i_], 0, len(D))); e_ = int(np.clip(bt[i_ + 1], 0, len(D)))
+        return float(np.sqrt(np.mean(D[a_:e_] ** 2))) + 1e-9 if e_ > a_ else 1e-9
+    _rD = np.array([_rms_viertel(i_) for i_ in range(nb)])
     _medD = float(np.median(_rD[_rD > 1e-6])) if np.any(_rD > 1e-6) else 1.0
     stille = {i_ for i_ in range(nb) if 20 * np.log10(_rD[i_] / _medD) < -25}
     _becken = np.array(sorted(t_ * SR for t_ in (_ad.get('becken') or [])))
@@ -461,13 +464,21 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
     ev_out = neu_
     ber['stopp'] = {'fill_viertel': len(fill), 'stille_viertel': len(stille), 'weg_fill': w_f, 'weg_stille': w_s,
                     'weg_becken': w_b}
+    # 3. Dez 2026 (App-Absturz „shapes (0,2)“): Schläge vor 0:00 oder nach dem Song-Ende (aus der Raster-
+    # Verlängerung) werden verworfen, bevor geschrieben wird; Werte sicher als Zahl
+    _vor_n = len(ev_out)
+    ev_out = sorted((int(s_), float(d_) if np.isfinite(d_) else -20.0, a_) for s_, d_, a_ in ev_out
+                    if 0 <= int(s_) < N and a_ in kl)
+    ber['ausserhalb_verworfen'] = _vor_n - len(ev_out)
     zl = {}
     for j, (s, db, art) in enumerate(ev_out):
         pool = kl[art]; x = pool[zl.get(art, 0) % len(pool)] * 10 ** ((db - 6) / 20); zl[art] = zl.get(art, 0) + 1
         if art in OFFEN and j + 1 < len(ev_out):
             n_ = ev_out[j + 1][0] - s + int(.01 * SR); x = x[:max(1, n_)].copy(); f_ = min(int(.012 * SR), len(x))
             x[-f_:] *= np.linspace(1, 0, f_)[:, None]
-        e = min(len(y), s + len(x)); y[s:e] += x[:e - s]
+        e = min(len(y), s + len(x))
+        if e > s:
+            y[s:e] += x[:e - s]
     y = y[:N]
     sf.write(ziel_wav, y.astype(np.float32), SR, subtype='FLOAT')
     abschn = []
@@ -494,6 +505,8 @@ def ausfuehren_d(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, 
         nm = min(k, key=k.get); alle[f] = (nm, round(k[nm], 3), sorted(k.items(), key=lambda x: x[1])[:4])
         if best is None or k[nm] < best[1]:
             best = (f, k[nm], nm)
+    if best is None:
+        raise RuntimeError('kein Hi-Hat-Raster passt (zu wenige Hi-Hat-Schläge erkannt)')
     ber = ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=melde, faktor=best[0])
     ber['raster_vergleich'] = {str(f): [v[0], v[1]] for f, v in alle.items()}
     ber['raster_kandidaten'] = {str(f): [(n, round(c, 3)) for n, c in v[2]] for f, v in alle.items()}

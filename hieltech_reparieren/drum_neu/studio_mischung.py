@@ -61,7 +61,7 @@ def mischen(spuren, gruppe_von, soll=None, sr=SR):
         ist[g] = schlag_lautheit(sum(np.asarray(spuren[n], dtype=np.float64) for n in ns), sr)
     if ist.get("kick") is None:                        # ohne Kick: auf die lauteste Gruppe beziehen
         bezug = max((v for v in ist.values() if v is not None), default=0.0)
-        bezug_soll = max(soll.get(g, -6.0) for g, v in ist.items() if v is not None) if ist else 0.0
+        bezug_soll = max((soll.get(g, -6.0) for g, v in ist.items() if v is not None), default=0.0)   # 3. Dez: alles still
     else:
         bezug, bezug_soll = ist["kick"], soll["kick"]
     faktor, info = {}, {}
@@ -135,12 +135,14 @@ def aufnahme(spuren, gruppe_von, soll=None, sr=SR, spitze_dbfs=-3.0, toleranz_db
     pruef = []
     for runde in range(4):
         mix = sum(sp.values())
-        g = 10 ** (spitze_dbfs / 20) / (np.abs(mix).max() + 1e-12)
+        _sp = float(np.abs(mix).max()) if np.size(mix) else 0.0
+        g = 10 ** (spitze_dbfs / 20) / _sp if _sp > 1e-9 else 1.0   # 3. Dez: stiller/leerer Song → unverändert
         fertig = {n: v * g for n, v in sp.items()}; mix = mix * g
         _, info = mischen(fertig, gruppe_von, soll, sr)           # Kontrolle im fertigen Ergebnis
         abw = {k: v["geaendert_db"] for k, v in info.items()}
-        pruef.append({"runde": runde + 1, "abweichung_db": abw, "lufs": round(m.integrated_loudness(mix), 1),
-                      "spitze_dbfs": round(float(20 * np.log10(np.abs(mix).max() + 1e-12)), 1)})
+        _l = m.integrated_loudness(mix) if np.size(mix) else float("-inf")
+        pruef.append({"runde": runde + 1, "abweichung_db": abw, "lufs": round(_l, 1) if np.isfinite(_l) else None,
+                      "spitze_dbfs": round(float(20 * np.log10((np.abs(mix).max() if np.size(mix) else 0) + 1e-12)), 1)})
         schlecht = {k: v for k, v in abw.items() if abs(v) > toleranz_db}
         if not schlecht:
             break
