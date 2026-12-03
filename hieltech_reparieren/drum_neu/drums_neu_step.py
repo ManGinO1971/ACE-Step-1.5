@@ -597,7 +597,24 @@ def neu_spielen(eingabe, teile_dir, ziel, hh_ref=None, weg=None, nur=None, rimsh
                 if 0 < bn.count(51) < 8:
                     bn = [49 if n_ == 51 else n_ for n_ in bn]
                 bericht["becken_ride_mit_beweis"] = bn.count(51)
-            if kr.BIB and bh:
+            # 3. Dez 2026 (Inhaber, Weg A): mit KI-Plan wählt die Becken-ART eine feste Regel wie ein Schlagzeuger, nicht
+            # der Klang der KI-Spur (bei KI-Songs nicht verlässlich): einzeln = Crash; dicht hintereinander (≤ 2 s) im
+            # Wechsel Crash → Splash → Ride (voller Schlag). Ohne KI-Plan bleibt alles wie bisher.
+            _arten = None
+            if bh and _ki_becken_zeiten() is not None:
+                _o = sorted(range(len(bh)), key=lambda i_: bh[i_]["einsatz"])
+                bh = [bh[i_] for i_ in _o]
+                _arten, _klang = _becken_art_wie_schlagzeuger(bh, bericht)
+                if _arten:
+                    bn = [_BECKEN_ART[a_][2] for a_ in _arten]
+            if _arten:
+                y, ben = np.zeros((len(x), 2), np.float32), []
+                for _art in sorted(set(_arten)):
+                    teil_h = [h for h, a_ in zip(bh, _arten) if a_ == _art]
+                    y_, b_ = kr.becken_spielen2(len(x), x, teil_h, kr.becken_bibliothek(None, pfade=[_klang[_art]]))
+                    y += y_; ben += b_
+                ben.sort()
+            elif kr.BIB and bh:
                 # je Schlag der passendste Klang: Crash-Noten aus Crash/Splash/China, Ride-Noten aus Ride/Ride-Glocke
                 libs = {"crash": (kr.bib_pfade(("Crash", "Splash", "China")), (49, 57)),
                         "ride": (kr.bib_pfade(("Ride",)) or kr.bib_pfade(("Ride_Glocke",)) or kr.bib_pfade(("Crash",)), (51,))}
@@ -757,6 +774,30 @@ def _becken_ausklang_db(drums, t):
     if not len(pk) or not len(na):
         return -99.0
     return float(20 * np.log10(np.sqrt(np.mean(na ** 2)) + 1e-9) - 20 * np.log10(np.sqrt(np.mean(pk ** 2)) + 1e-9))
+
+
+# 3. Dez 2026 (Inhaber, Weg A): Becken-Art wie ein Schlagzeuger. Klänge aus der Bibliothek (Ordner, Datei, GM-Note).
+_BECKEN_ART = {"crash": ("Crash", "Cymb01.flac", 49),
+               "splash": ("Splash", "Splash_1.3s_AI_3009-1.wav", 55),
+               "ride": ("Ride", "Ride_lang_8.9s_AI_3008-5.wav", 51)}     # Ride voll angeschlagen (nicht Kante/Glocke)
+
+
+def _becken_art_wie_schlagzeuger(bh, bericht, luecke=2.0):
+    """Einzelner Becken-Schlag = Crash. Liegen Becken dicht hintereinander (Abstand ≤ luecke s), wechselt der Schlagzeuger
+    Crash → Splash → Ride → Crash … Rückgabe (Art je Schlag, {Art: Klang-Pfad}) oder (None, None), wenn der Crash-Klang
+    fehlt. Fehlt Splash/Ride, wird dort Crash genommen. bh muss nach Zeit sortiert sein. Gilt für jeden Song."""
+    wurzel = os.path.join(kr.BIB_DIR, "Akustik")
+    klang = {a_: os.path.join(wurzel, o_, f_) for a_, (o_, f_, _n) in _BECKEN_ART.items()}
+    if not os.path.isfile(klang["crash"]):
+        return None, None
+    folge = [a_ if os.path.isfile(klang[a_]) else "crash" for a_ in ("crash", "splash", "ride")]
+    arten, k, vor = [], 0, None
+    for h in bh:
+        t = h["einsatz"] / SR
+        k = k + 1 if vor is not None and t - vor <= luecke else 0
+        arten.append(folge[k % 3]); vor = t
+    bericht["becken_art_wie_schlagzeuger"] = [[round(h["einsatz"] / SR, 2), a_] for h, a_ in zip(bh, arten)]
+    return arten, klang
 
 
 def _becken_ki(bh, bericht, eingabe=None):
