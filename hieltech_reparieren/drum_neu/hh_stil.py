@@ -41,6 +41,38 @@ def _mono(p, n=None):
     return x
 
 
+_S53_CACHE = {}
+_TAMB_REGEL = False
+# Standard-Liste der Tamburin-Stile (gilt, wenn ai_kit/HiHat_Tamburin_Stile.json fehlt)
+TAMBURIN_STILE = ('Stil_07_Rockers_Militant', 'Stil_14_Vorschlag_tschi-ki', 'Stil_15_Achtel_offen_letzte_Achtel',
+                  'Stil_16_Akzent_auf_Zaehlzeiten', 'Stil_17_Akzent_auf_Offbeats', 'Stil_23_16tel_offen_auf_4und')
+
+
+def _s53_laden(N):
+    """4. Dez 2026: 53er-Spuren des ganzen Songs (Hi-Hat, Tamburin, Toms, Snare, Congas, Percussion) – vom
+    Schlagzeug-Schritt über HIELTECH_S53_JSON mitgegeben. Fehlen sie, bleibt alles wie vorher."""
+    try:
+        d = json.loads(os.environ.get('HIELTECH_S53_JSON') or '{}')
+    except ValueError:
+        d = {}
+    key = (N, tuple(sorted(d.items())))
+    if key not in _S53_CACHE:
+        out = {}
+        for k, p in d.items():
+            try:
+                if p and os.path.isfile(p):
+                    out[k] = _mono(p, N)
+            except Exception:  # noqa: BLE001
+                pass
+        _S53_CACHE.clear(); _S53_CACHE[key] = out
+    return _S53_CACHE[key]
+
+
+def _pegel(x, o, lang=.03):
+    o = int(max(0, o)); seg = x[o:o + int(lang * SR)]
+    return 20 * np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-9) if len(seg) else -180.0
+
+
 def _klang(kit_dir, name):
     x, sr = sf.read(os.path.join(kit_dir, name), always_2d=True)
     if sr != SR:
@@ -168,6 +200,16 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
                 keep.append(i)
         ev = ev[keep]
 
+    # 4. Dez 2026 (Inhaber, Mama Afrika Calling): SONDERFALL „Tamburin deckt die Hi-Hat zu“ – es gibt im Song ein
+    # Tamburin (53er), und die 53er-Trennung findet keine eigene Hi-Hat (≥ 20 dB leiser als die getrennte Hi-Hat-Spur, die
+    # Hi-Hat steckt mit im Tamburin). Nur dann greifen die Tamburin-Regeln unten; alle anderen Songs bleiben wie bisher.
+    S53 = _s53_laden(N)
+    _hh53, _tb = S53.get('hh'), S53.get('tambourine')
+    _r = lambda x_: np.sqrt(np.mean(x_ ** 2)) + 1e-12
+    _deckt = bool(_hh53 is not None and _tb is not None and 20 * np.log10(_r(_tb) / _r(H)) > -20
+                  and 20 * np.log10(_r(_hh53) / _r(H)) <= -20)
+    ber['tamburin_deckt_hihat'] = _deckt
+
     # offen/halboffen: nicht nach fester Zeit (die getrennte Spur hat Hall und Reste), sondern im Vergleich zu den
     # anderen Hi-Hat-Schlägen DIESES Songs – klingt ein Schlag 120–200 ms danach deutlich (≥ 6 dB) länger nach als
     # die meisten, war die Hi-Hat offen
@@ -237,6 +279,32 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         S[i, sl] = 1; TR[(i, sl)] = int(o)
         if offen(o):
             Oo[i, sl] = 1
+    # 4. Dez 2026 (Inhaber, Mama Afrika Calling): Hi-Hat und Tamburin spielen ZUSAMMEN – das Tamburin füllt die Lücken
+    # leise und gleichmäßig, die Hi-Hat setzt die lauten Schläge. Gibt es im Song ein Tamburin (53er), wird je Stelle im
+    # Viertel gemessen, wie laut die Schläge dort im Mittel sind: Stellen, die regelmäßig gespielt werden, aber ≥ 10 dB
+    # leiser sind als die lautesten Stellen, sind die Tamburin-Schicht – sie zählen für den Hi-Hat-Stil nicht.
+    ber['tamburin_schicht'] = None
+    if _deckt and len(TR) > 32:
+        _tbr = np.sqrt(np.mean(_tb ** 2)) + 1e-12; _hr = np.sqrt(np.mean(H ** 2)) + 1e-12
+        if 20 * np.log10(_tbr / _hr) > -20:                     # Tamburin hörbar im Verhältnis zur Hi-Hat-Spur
+            _pl = {k_: _pegel(H, o_, .025) for k_, o_ in TR.items()}
+            _nviert = max(1, int(np.sum(S.sum(1) > 0)))
+            st_ = {}
+            for (i_, sl_), v_ in _pl.items():
+                st_.setdefault(sl_, []).append(v_)
+            med = {sl_: float(np.median(v_)) for sl_, v_ in st_.items() if len(v_) >= 0.2 * _nviert}
+            if len(med) >= 3:
+                top = max(med.values())
+                # 4. Dez (Inhaber: „Hi-Hat muss nicht schnell sein – mit Tamburin wirkt es schnell“): mit Tamburin zählen
+                # für den Stil nur die lauten Hi-Hat-Stellen (höchstens 6 dB unter der lautesten)
+                leise = {sl_ for sl_, m_ in med.items() if m_ <= top - 10}
+                raus = [k_ for k_ in TR if k_[1] in leise]
+                if leise and len(raus) <= 0.7 * len(TR):
+                    for k_ in raus:
+                        S[k_] = 0; Oo[k_] = 0; TR.pop(k_)
+                ber['tamburin_schicht'] = {'stellen_db': {str(k_): round(v_ - top, 1) for k_, v_ in sorted(med.items())},
+                                           'tamburin_stellen': sorted(int(x_) for x_ in leise), 'schlaege_raus': len(raus)
+                                           if leise and len(raus) <= 0.7 * (len(TR) + len(raus)) else 0}
     _M = json.load(open(muster_json))
     V = vorlagen(_M)
     namen = list(V)
@@ -276,7 +344,12 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
         V[nm]['ev'] = evs
     # Lautstärke je Song-Schlag (Hi-Hat-Spur), bezogen auf die lauten Schläge des Songs → Betonung vergleichen
     import scipy.signal as _sg
-    _bh, _ah = _sg.butter(4, 6000 / (SR / 2), 'high'); _Dh = _sg.lfilter(_bh, _ah, D)   # D: Betonung im ganzen Schlagzeug
+    _bh, _ah = _sg.butter(4, 6000 / (SR / 2), 'high')
+    # D: Betonung im ganzen Schlagzeug. 4. Dez: deckt das Tamburin die Hi-Hat zu, aus der getrennten Hi-Hat-Spur – im
+    # ganzen Schlagzeug übertönen Kick/Snare die leisen Hi-Hat-Schläge (gemessen: Shuffle-„a“ −25 dB statt −6 dB)
+    _bq = H if _deckt else D
+    ber['betonung_aus'] = 'Hi-Hat-Spur' if _deckt else 'ganzes Schlagzeug'
+    _Dh = _sg.lfilter(_bh, _ah, _bq)
     _lv = {k_: 20 * np.log10(np.abs(_Dh[int(o):int(o) + 700]).max() + 1e-9) for k_, o in TR.items()}
     _l90 = float(np.percentile(list(_lv.values()), 90)) if _lv else 0.0
     SE = {}
@@ -316,8 +389,29 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
             dd.append(min(v)); rr.append(int(np.argmin(v)))
         DM[nm] = np.array(dd); RM[nm] = np.array(rr)
     # Haupt-Stil = bester über den ganzen Song (ein Song hat meist 1–2 Stile; einzelne Takte entscheiden nicht)
+    # 4. Dez 2026 (Inhaber): spielt ein Tamburin mit (Tamburin-Schicht gefunden), spielt der Schlagzeuger meist eine RUHIGE
+    # Hi-Hat auf der Zählzeit (1, 2, 3, 4 – meist zu, ein Schlag im Takt halb offen); das Tamburin macht es schnell.
+    # Dann kommen nur ruhige eigene Stile in Frage: genau 1 kräftiger Schlag je Viertel und ein Schlag auf der 1
+    # (aus den Stil-Aufnahmen gemessen, nicht nach Namen). Gilt für jeden Song mit Tamburin.
+    tamb_regel = bool(_deckt and ber.get('tamburin_schicht') and ber['tamburin_schicht'].get('tamburin_stellen'))
+    if tamb_regel:
+        # 4. Dez 2026 abends (Inhaber, nach Hörtest Mama Afrika Calling): deckt ein Tamburin die Hi-Hat zu, wählt die App
+        # nur aus den „Tamburin-Stilen“ (eigene Liste in ai_kit/HiHat_Tamburin_Stile.json, vom Inhaber ausgesucht) – den,
+        # der am besten zu den lauten Hi-Hat-Schlägen passt. Der Stil spielt durch, so wie er aufgenommen ist.
+        try:
+            ts_ = json.load(open(os.path.join(kit_dir, 'HiHat_Tamburin_Stile.json')))['stile']
+        except Exception:  # noqa: BLE001
+            ts_ = list(TAMBURIN_STILE)
+        ts_ = [n_ for n_ in ts_ if n_ in namen]
+        if ts_:
+            namen = ts_
+            ber['tamburin_regel'] = {'tamburin_stile': ts_}
+        else:
+            tamb_regel = False
     summe = {nm: float(DM[nm][aktiv].sum()) for nm in namen}
     _n_song = max(1, int(sum(S[k:k + 4].sum() for k, a_ in zip(takte, aktiv) if a_)))
+    global _TAMB_REGEL
+    _TAMB_REGEL = tamb_regel
     if nur_kosten:
         return {nm: v / _n_song for nm, v in summe.items()}
     haupt = min(summe, key=summe.get)
@@ -386,6 +480,53 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
                     if abs(d_) <= 1 / 8:
                         LAGE.setdefault((n_, bb, sl), []).append(d_)
     LAGE = {k: float(np.median(v)) for k, v in LAGE.items() if len(v) >= 4}
+    if tamb_regel:
+        LAGE = {}          # 4. Dez (Inhaber: „soll im Takt bleiben“): mit Tamburin genau auf der Zählzeit
+        # Raster gleichmäßig machen: die erkannten Zählzeiten schwanken (gemessen 0,35–0,48 s bei festem Tempo) – je
+        # Zählzeit eine Gerade durch die 16 Zählzeiten um sie herum (folgt langsamen Tempo-Änderungen, nicht dem Zittern)
+        _bt0 = bt.copy(); _n = len(bt); _bt = np.empty(_n)
+        for i_ in range(_n):
+            a_, e_ = max(0, i_ - 8), min(_n, i_ + 9)
+            ii_ = np.arange(a_, e_); c_ = np.polyfit(ii_, _bt0[a_:e_], 1)
+            _bt[i_] = c_[0] * i_ + c_[1]
+        bt = _bt; q = np.diff(bt)
+        ber['tamburin_regel']['raster_geglaettet_ms'] = round(float(np.median(np.abs(_bt - _bt0)) / SR * 1000), 1)
+        # 4. Dez abends (Inhaber: „raus aus dem Takt – rechne es mit der Kick“): die Kick liegt auf Zählzeit oder „und“.
+        # Gemessen, wo die Kicks im Achtel-Raster liegen (Kreis-Mittel); liegen sie einheitlich daneben, wird das ganze
+        # Raster um diesen Betrag verschoben (höchstens eine Sechzehntel), so dass Zählzeit und Kick zusammenfallen.
+        try:                                   # Kick-Schläge, die die KI hört (nur echte Kick, kein Übersprechen)
+            _kk = np.array(sorted(set((json.load(open(ki_plan)).get('adtof') or {}).get('kick') or [])), float) * SR
+        except Exception:  # noqa: BLE001
+            _kk = np.asarray(kick if kick is not None else [], float)
+        if len(_kk) >= 8:
+            _i = np.searchsorted(bt, _kk) - 1
+            _ok = (_i >= 0) & (_i < len(q))
+            if _ok.sum() >= 8:
+                _fr = (_kk[_ok] - bt[_i[_ok]]) / (q[_i[_ok]] / 2)          # Lage in Achteln
+                _z = np.mean(np.exp(2j * np.pi * _fr)); _R = float(np.abs(_z))
+                _phi = float(np.angle(_z) / (2 * np.pi))                    # −0,5 … 0,5 Achtel
+                _sh = _phi * float(np.median(q)) / 2
+                ber['tamburin_regel']['kick_lage_ms'] = round(_sh / SR * 1000, 1)
+                ber['tamburin_regel']['kick_einheitlich'] = round(_R, 2)
+                # Raster an die Kick anpassen: jede Kick gehört zu einer Achtel; je Zählzeit eine Gerade durch die Kicks der
+                # ±16 Zählzeiten um sie herum (Zeit über Achtel-Nummer) – Tempo und Lage kommen so aus der Kick, auch wenn
+                # das erkannte Tempo leicht daneben liegt (gemessen: Kick wandert in 80 s um 0,18 Zählzeiten)
+                for _it in range(2):
+                    _i = np.searchsorted(bt, _kk) - 1; _ok = (_i >= 0) & (_i < len(q))
+                    _e = np.round(2 * (_i[_ok] + (_kk[_ok] - bt[_i[_ok]]) / q[_i[_ok]]))
+                    _tk = _kk[_ok]
+                    _neu = bt.copy()
+                    for i_ in range(len(bt)):
+                        _m = np.abs(_e - 2 * i_) <= 32
+                        if _m.sum() >= 6 and len(np.unique(_e[_m])) >= 3:
+                            c_ = np.polyfit(_e[_m], _tk[_m], 1)
+                            if abs(c_[0] * 2 - float(np.median(q))) < 0.1 * float(np.median(q)):
+                                _neu[i_] = c_[0] * 2 * i_ + c_[1]
+                    bt = _neu; q = np.diff(bt)
+                _i = np.searchsorted(bt, _kk) - 1; _ok = (_i >= 0) & (_i < len(q))
+                _fr2 = (_kk[_ok] - bt[_i[_ok]]) / (q[_i[_ok]] / 2)
+                _fr2 = (_fr2 + 0.5) % 1 - 0.5
+                ber['tamburin_regel']['kick_abstand_nachher_ms'] = round(float(np.median(np.abs(_fr2))) * float(np.median(q)) / 2 / SR * 1000, 1)
     ber['lage_vom_schlagzeuger_ms'] = {f"{k[1]}.{k[2]}": round(v * float(np.median(q)) / SR * 1000, 1) for k, v in LAGE.items() if k[0] == haupt}
     # spielen
     kl = {a: [_klang(kit_dir, n) for n in v] for a, v in KLAENGE.items()}
@@ -419,7 +560,7 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
                 kand = [(abs(o_ - t), s_) for (i2, s_), o_ in TR.items() if i2 == i and (i2, s_) not in _benutzt]
                 if kand:
                     dd_, s_ = min(kand)
-                    if dd_ <= q[i] / 8:
+                    if dd_ <= (.03 * SR if tamb_regel else q[i] / 8):
                         _benutzt.add((i, s_)); t = TR[(i, s_)]
                         db += float(np.clip(0.7 * (_lv[(i, s_)] - _sl_med.get(s_, _lv[(i, s_)])), -4, 4))
                     else:
@@ -428,6 +569,31 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
                     db += float(np.clip(_rng.normal(0, 1.0), -1.5, 1.5))
                 ev_out.append((int(t), db, Vn['A'][key]))
     ev_out.sort()
+    # 4. Dez 2026 abends (Inhaber): Sonderfall Tamburin – an RUHIGEN Stellen des Songs (Anfang, Mitte oder Ende, kaum
+    # Instrumente) spielt der Stil nur seine geschlossenen Schläge, kein halb Offen, bis der Song wieder voll ist.
+    # Ruhig = Takt im ganzen Song ≥ 6 dB leiser als die lauten Takte (75 %-Wert), mindestens 2 Takte am Stück.
+    if tamb_regel and ev_out:
+        _sp = os.path.join(os.path.dirname(ki_plan), 'ki_song.wav')
+        try:
+            _so = _mono(_sp, N) if os.path.isfile(_sp) else None
+        except Exception:  # noqa: BLE001
+            _so = None
+        if _so is not None:
+            _tk = [k_ for k_, n_ in zip(takte, nm_) if n_ and k_ + 4 < len(bt)]
+            _db = {k_: 20 * np.log10(np.sqrt(np.mean(_so[int(bt[k_]):int(bt[k_ + 4])] ** 2)) + 1e-12) for k_ in _tk}
+            if len(_db) >= 4:
+                _ref = float(np.percentile(list(_db.values()), 75))
+                _ru = [k_ for k_ in _tk if _db[k_] <= _ref - 6]
+                _ruhig = set()
+                for k_ in _ru:                           # nur, wenn mindestens 2 ruhige Takte nebeneinander liegen
+                    if (k_ - 4) in _ru or (k_ + 4) in _ru:
+                        _ruhig.add(k_)
+                if _ruhig:
+                    _gr = [(int(bt[k_]), int(bt[k_ + 4])) for k_ in sorted(_ruhig)]
+                    _vor = len(ev_out)
+                    ev_out = [e_ for e_ in ev_out if not (e_[2] in OFFEN and any(a_ <= e_[0] < b_ for a_, b_ in _gr))]
+                    ber['tamburin_regel']['ruhige_takte'] = [round(bt[k_] / SR, 1) for k_ in sorted(_ruhig)]
+                    ber['tamburin_regel']['ruhig_offen_weg'] = _vor - len(ev_out)
     # C: zwei Stil-Schläge auf demselben Anschlag (≤ 30 ms) → nur einer (der lautere), sonst klingt es doppelt
     _d = []
     for e_ in ev_out:
@@ -460,7 +626,7 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
             fehlt.setdefault(p_, []).append(o)
     dazu = 0
     for p_, os_ in fehlt.items():
-        if len(os_) >= 0.5 * n_aktiv:
+        if len(os_) >= 0.5 * n_aktiv and not tamb_regel:      # mit Tamburin: ruhig bleiben, nichts dazu
             for o in os_:
                 i = int(np.searchsorted(bt, o) - 1); sl_ = int(round((o - bt[i]) / q[i] * SLOTS)) % SLOTS
                 lv = _lv.get((i, sl_), _l90 - 6)
@@ -474,6 +640,8 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
             nie.setdefault(p_, []).append((j_, ok_))
     weg = set()
     for p_, lst in nie.items():
+        if tamb_regel:
+            break          # 4. Dez abends: mit Tamburin spielt der Stil durch (Hi-Hat-Schläge im Original kaum zu hören)
         if len(lst) >= 0.5 * n_aktiv and sum(ok_ for _, ok_ in lst) <= 0.2 * len(lst):
             weg |= {j_ for j_, ok_ in lst if not ok_}
     ev_out = sorted(e_ for j_, e_ in enumerate(ev_out) if j_ not in weg)
@@ -490,7 +658,18 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
             if 0 <= i_ < nb:
                 c[i_] = c.get(i_, 0) + 1
         return c
-    _toms, _snare = _je_viertel(_ad.get('toms')), _je_viertel(_ad.get('snare'))
+    # 4. Dez 2026 (Sonderfall Tamburin): Hand-Trommeln (Congas/Percussion, 53er) sind kein Fill des Schlagzeugers – ein KI-Tom/Snare-Schlag
+    # zählt nur, wenn die 53er-Tom/Snare dort nicht klar leiser ist als Congas + Percussion (≥ 6 dB). Ohne 53er wie bisher.
+    _hand = [S53[k_] for k_ in ('congas', 'percussion') if k_ in S53]
+    _hand = (sum(_hand) if _hand and _deckt else None)            # nur im Sonderfall „Tamburin deckt die Hi-Hat“
+    def _echt(lst, k53):
+        if _hand is None or k53 not in S53 or not lst:
+            return lst
+        return [t_ for t_ in lst if _pegel(S53[k53], t_ * SR, .05) >= _pegel(_hand, t_ * SR, .05) - 6]
+    _tl, _sl = _echt(_ad.get('toms'), 'toms'), _echt(_ad.get('snare'), 'snare')
+    ber['fill_hand_trommeln_raus'] = {'toms': len(_ad.get('toms') or []) - len(_tl or []),
+                                      'snare': len(_ad.get('snare') or []) - len(_sl or [])}
+    _toms, _snare = _je_viertel(_tl), _je_viertel(_sl)
     fill = {i_ for i_ in range(nb) if _toms.get(i_, 0) >= 1 or _snare.get(i_, 0) >= 2}
     def _rms_viertel(i_):                               # 3. Dez: Viertel vor 0:00 / nach dem Ende sicher schneiden
         a_ = int(np.clip(bt[i_], 0, len(D))); e_ = int(np.clip(bt[i_ + 1], 0, len(D)))
@@ -554,7 +733,11 @@ def ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, me
 def ausfuehren_d(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=print):
     """D: Stil nach Schlägen erkennen, bei halbem, normalem und doppeltem Raster – das beste Raster gewinnt."""
     best = None; alle = {}
+    global _TAMB_REGEL
+    _TAMB_REGEL = False
     for f in (1.0, 2.0, 0.5, -0.5):
+        if f != 1.0 and _TAMB_REGEL and best is not None:
+            break          # 4. Dez: mit Tamburin ruhig auf der erkannten Zählzeit (1, 2, 3, 4) – kein doppeltes Raster
         try:
             k = ausfuehren(drums_wav, teile_dir, ki_plan, muster_json, kit_dir, ziel_wav, melde=lambda *a: None,
                            faktor=f, nur_kosten=True)

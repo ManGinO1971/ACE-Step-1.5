@@ -1574,6 +1574,8 @@ def main():
                 melde(f"… KI-Plan übersprungen ({str(e)[:150]})")
         trommel_info = {}
         s53 = {t: getattr(a, f"s53_{t}") for t in ("toms", "snare", "congas", "percussion", "hh", "tambourine")}
+        # 4. Dez 2026: 53er-Spuren auch für die Hi-Hat nach Stil (Tamburin/Hand-Trommeln erkennen, hh_stil.py)
+        os.environ["HIELTECH_S53_JSON"] = json.dumps({k: v for k, v in s53.items() if v and os.path.isfile(v)})
         # 28. Nov 2026 (Money Tumble Down, „gut, bauen“): spielen Hand-Trommeln (Congas/Djembe) laut und oft mit, wird
         # der Schlagzeug-Stem erst gesäubert (Djembe-Bass als zweite Kick, Trommel-Reste als Snare/Toms) und dann noch
         # einmal in Kick/Snare/… getrennt. Ohne Hand-Trommeln bleibt alles wie vorher.
