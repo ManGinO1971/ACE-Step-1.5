@@ -4390,6 +4390,8 @@ _HIELTECH_REPARIEREN_MODULE = {
                            # 21. Nov 2026: 53er-Spuren für Trommel-Abzug + Feinschliff (sonst „argumente_ungueltig“)
                            "--s53-toms": "datei", "--s53-snare": "datei", "--s53-congas": "datei",
                            "--s53-percussion": "datei", "--s53-hh": "datei",
+                           # 5. Dez 2026: Tamburin-Spur für den Hi-Hat-/Becken-Sonderfall (sonst „argumente_ungueltig“)
+                           "--s53-tambourine": "datei",
                            # 22. Nov 2026: Schlag für Schlag + Hi-Hat-Hörmodell (ganzer Song; Rückweg-Schalter)
                            "--song": "datei", "--ohne-schlag-fuer-schlag": 0}},
     "bass": {"skript": os.path.join("bass_neu", "bass_neu_step.py"), "klang": ["bass_neu"], "modelle": False,
