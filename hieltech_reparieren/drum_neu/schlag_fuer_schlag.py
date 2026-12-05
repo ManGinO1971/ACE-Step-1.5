@@ -1399,6 +1399,8 @@ def ausfuehren(G, teile_roh, s53, song_pfad, eingabe, rep_ber, fb, samples, tren
             continue
         j = s0 + int(np.argmax(seg > seg.max() * 0.3))
         nm = shots[min(shots, key=lambda k: abs(k - t))] if shots else None
+        if not nm and os.environ.get('HIELTECH_TAMBURIN_SONDERFALL') == '1':
+            nm = 'Crash/Cymb01.flac'       # 5. Dez 2026: Sonderfall Tamburin – KI-Becken ohne Klang aus G: Crash
         p_ = os.path.join(samples, 'bibliothek', 'Akustik', nm) if nm else None
         if not p_ or not os.path.isfile(p_):
             continue

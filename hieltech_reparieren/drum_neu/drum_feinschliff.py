@@ -317,6 +317,15 @@ def becken(d, n, ber, norm_l=None):
         except Exception:  # noqa: BLE001
             _KI_B = None
     spz = lambda v, t: 20 * np.log10(np.abs(v[int(t * SR):int(t * SR) + int(0.05 * SR)]).max() + 1e-9)
+    # 5. Dez 2026 (Inhaber, Mama Afrika Teil 2): Sonderfall „Tamburin deckt die Hi-Hat“ – gespielt wird genau an den
+    # Becken-Zeiten der KI (zwei ≤ 0,3 s → eins), nichts ergänzt; sonst gehen leise gerenderte KI-Becken hier verloren
+    if os.environ.get("HIELTECH_TAMBURIN_SONDERFALL") == "1" and _KI_B:
+        gespielt = []
+        for t in sorted(_KI_B):
+            if t <= n / SR - 0.05 and not (gespielt and t - gespielt[-1] <= 0.3):
+                gespielt.append(t)
+        ob = []
+        ber["becken_tamburin_sonderfall"] = True
     for i in ob:
         t = i / SR
         if t > n / SR - 1 or any(abs(t - g_) < 1.0 for g_ in gespielt + neu):

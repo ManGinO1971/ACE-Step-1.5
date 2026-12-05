@@ -800,6 +800,24 @@ def _becken_art_wie_schlagzeuger(bh, bericht, luecke=2.0):
     return arten, klang
 
 
+def _tamburin_deckt_hihat(hoch):
+    """4. Dez 2026: Sonderfall „Tamburin deckt die Hi-Hat zu“ (wie hh_stil.py): das 53er-Tamburin ist hörbar (höchstens
+    20 dB unter den Höhen 5–14 kHz der Schlagzeugspur) und die 53er-Hi-Hat fehlt (mindestens 20 dB darunter). Ohne
+    53er-Spuren oder Höhen: kein Sonderfall."""
+    if hoch is None:
+        return False
+    try:
+        d53 = json.loads(os.environ.get("HIELTECH_S53_JSON") or "{}")
+        if not d53.get("tambourine") or not d53.get("hh"):
+            return False
+        r = lambda x_: float(np.sqrt(np.mean(np.asarray(x_, float) ** 2))) + 1e-12
+        ref = r(hoch)
+        tb = r(d.lade(d53["tambourine"]).mean(1)); hh = r(d.lade(d53["hh"]).mean(1))
+        return bool(20 * np.log10(tb / ref) > -20 and 20 * np.log10(hh / ref) <= -20)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _becken_ki(bh, bericht, eingabe=None):
     """3. Dez 2026 (Inhaber: „Ride die ganze Zeit, im Original nicht da“): bei KI-Songs liefert die Trennung in der
     Ride-/Crash-Spur viel Übersprechen (Hi-Hat, Shaker). Ein Becken wird nur gespielt, wenn die KI (ADTOF) dort ein Becken
@@ -821,6 +839,13 @@ def _becken_ki(bh, bericht, eingabe=None):
             hoch = _sg.filtfilt(_b, _a, _x)
         except Exception:  # noqa: BLE001
             hoch = None
+    # 4. Dez 2026 (Inhaber, Mama Afrika Calling Teil 2: 32 Becken, die KI hört 5): deckt ein Tamburin die Hi-Hat zu
+    # (wie im Hi-Hat-Sonderfall: 53er-Tamburin hörbar, 53er-Hi-Hat fehlt), hält das Tamburin die Höhen dauernd oben – die
+    # Ausklang-Prüfung hält dann fast jeden Schlag für ein Becken. In diesem Fall zählt nur, was die KI als Becken hört.
+    deckt = _tamburin_deckt_hihat(hoch)
+    bericht["becken_tamburin_sonderfall"] = deckt
+    if deckt:                    # Feinschliff + Schlag für Schlag: alle KI-Becken bis zum Schluss durchreichen
+        os.environ["HIELTECH_TAMBURIN_SONDERFALL"] = "1"
     gut, kurz = [], []
     for h in bh:
         t = h["einsatz"] / SR
@@ -828,12 +853,26 @@ def _becken_ki(bh, bericht, eingabe=None):
         h["ki_becken"] = nah
         if nah:
             gut.append(h); continue
+        if deckt:
+            kurz.append(round(t, 2)); continue
         # ohne KI-Bestätigung: klingt es wie ein Becken aus? (nach 0,3 s höchstens 12 dB leiser, nicht lauter werdend –
         # lauter werdend heißt: dort beginnt etwas anderes, kein Becken-Schlag)
         ak = _becken_ausklang_db(hoch, t) if hoch is not None else (0.0 if h["pegel"] >= oben - 6 else -99.0)
         if -12 <= ak <= 3:
             gut.append(h); continue
         kurz.append(round(t, 2))
+    # Sonderfall: hört die KI ein Becken, ohne dass ein Kandidat ≤ 80 ms daneben liegt (Mama Afrika Teil 2: KI-Becken
+    # 0,42–0,48 s neben den Kandidaten), wird der nächste Kandidat (≤ 0,5 s) auf die KI-Zeit gelegt – gespielt wird genau
+    # dort, wo die KI das Becken hört.
+    if deckt and len(K):
+        for k_ in K:
+            if any(abs(h["einsatz"] / SR - k_) <= 0.08 for h in gut):
+                continue
+            kand = [h for h in bh if abs(h["einsatz"] / SR - k_) <= 0.5]
+            if kand:
+                h2 = dict(min(kand, key=lambda h: abs(h["einsatz"] / SR - k_)))
+                h2["einsatz"] = int(round(k_ * SR)); h2["ki_becken"] = True
+                gut.append(h2)
     # zwei Kandidaten auf einem Becken-Schlag (≤ 0,3 s) → einer (der kräftigere)
     gut.sort(key=lambda h: h["einsatz"]); ein = []
     for h in gut:
