@@ -20,7 +20,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 WORKDIR /app
-COPY . /app/
+# NEU (5. Dez 2026, Build-Zeit): Zuerst NUR die Dateien kopieren, die die großen Installationen brauchen.
+# Vorher stand hier "COPY . /app/" – dadurch hat jede kleine Code-Änderung (z. B. drum_neu/*.py) alle
+# Installationen darunter neu ausgelöst (~30 Min., RunPod-Grenze 1800 s). Jetzt bleiben sie im Docker-Cache,
+# solange sich diese wenigen Dateien nicht ändern. Der restliche Code kommt erst ganz unten ("COPY . /app/").
+COPY pyproject.toml uv.lock README.md /app/
+COPY acestep/third_parts/nano-vllm /app/acestep/third_parts/nano-vllm
+COPY prefetch_vocals_models.py df_compat.py hieltech_librosa_kompat.py /app/
 
 # Re-resolve the lock before syncing: a new dependency (demucs, for the
 # background-stem overlay feature) was added to pyproject.toml without a
@@ -28,8 +34,9 @@ COPY . /app/
 # index which isn't reachable from every environment that edits this file.
 # `uv lock` on the actual build machine (which does have that access) keeps
 # `--frozen` meaningful again instead of failing on a stale lockfile.
-RUN uv lock
-RUN uv sync --frozen --no-dev --python python3.11
+RUN uv lock && cp /app/uv.lock /opt/hieltech_uv.lock
+# Nur die Abhängigkeiten installieren, noch nicht das Projekt selbst (dessen Code kommt erst unten).
+RUN uv sync --frozen --no-dev --no-install-project --python python3.11
 
 # Separate, isolierte Python-3.10-venv NUR fuer die RVC-Stimmwechsel-
 # Abhaengigkeiten von rvc_convert_step.py (fairseq==0.12.2, rvc-python,
@@ -133,6 +140,13 @@ RUN mkdir -p /opt/hieltech_nsf_vocoder \
     && /app/.venv/bin/python -m zipfile -e /tmp/pc_nsf.zip /opt/hieltech_nsf_vocoder \
     && rm -f /tmp/pc_nsf.zip \
     && ls /opt/hieltech_nsf_vocoder/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.ckpt || true
+
+# NEU (5. Dez 2026): Jetzt erst der ganze Code. Nur ab hier wird bei einer Code-Änderung neu gebaut (wenige Minuten).
+# Die oben frisch erzeugte uv.lock zurücklegen (sonst würde die alte aus dem Repo sie überschreiben), dann nur noch
+# das Projekt selbst einbinden – alle Pakete sind schon da.
+COPY . /app/
+RUN cp /opt/hieltech_uv.lock /app/uv.lock \
+    && uv sync --frozen --no-dev --python python3.11
 
 RUN mkdir -p /app/checkpoints /app/output
 
