@@ -253,8 +253,72 @@ HOCH = klang('Snare_hoch_lang_450ms_AI_3004-3.wav')
 RR = [klang('Snare_normal_stark_175ms_AI_3003-1.wav'), klang('Snare_normal_215ms_AI_3003-6.wav'), klang('Snare_normal_385ms_AI_3003-8.wav')]
 gmed = np.median([i['lv'] for i in info if i['art'] == 'grund'] or [top]); fmed = np.median([i['lv'] for i in info if i['art'] != 'grund'] or [top])
 rr = 0; letzt = -10 ** 9; zahl = {}
-for i in info:
-    an = anschlag(M['snare'], i['p'])
+ber['snare_an_ki'] = 0
+_AN = [anschlag(M['snare'], j['p']) for j in info]
+# 5. Dez 2026 (Inhaber: „manche Rims ohne Kick einen kleinen Tick spät“): Rim/Snare, die NICHT mit der Kick kommen, lagen
+# im Median 6 ms, ein Drittel 8–22 ms hinter dem Raster der Kick (mit Kick: 1 ms). Raster = Achtel aus den Kick-Schlägen
+# (lokal ±4 s), Unterteilung gerade (16tel) oder Triole – was zum Song passt. Ab 6 ms auf das Raster, ein Rest von 30 %
+# (max. ±4 ms) bleibt lebendig – wie die Snare-Straffung in Schlag für Schlag. Über 25 ms (Fills, Flams) bleibt alles.
+_U = float(q)                                  # Raster-Einheit 0,3–0,6 s (Beat-Erkennung liefert oft das Doppelte/Halbe)
+while _U < .3 * SR:
+    _U *= 2
+while _U > .6 * SR:
+    _U /= 2
+def _raster(p, teil):
+    k = kp[np.abs(kp - p) < 4 * SR]
+    if len(k) < 6:
+        return None
+    n_ = np.round((k - k[0]) / _U); e_, o_ = np.linalg.lstsq(np.vstack([n_, np.ones_like(n_)]).T, k.astype(float), rcond=None)[0]
+    if not (.8 * _U < e_ < 1.25 * _U):
+        return None
+    return o_ + np.round((p - o_) / e_ * teil) * e_ / teil
+_TEIL = None
+if len(kp) >= 8:
+    _frei = [a_ for a_, j in zip(_AN, info) if not j['kick']]
+    _gt = {}
+    for _t in (2, 3):
+        _d = [abs(a_ - g_) / SR * 1000 for a_ in _frei for g_ in [_raster(a_, _t)] if g_ is not None]
+        if len(_d) >= 8:
+            _gt[_t] = float(np.median(_d))
+    # gerade oder Triole: die passende Teilung liegt klar näher (Mama Afrika: Triole 7 ms gegen gerade 73 ms)
+    if len(_gt) == 2 and min(_gt.values()) < 15 and min(_gt.values()) < .5 * max(_gt.values()):
+        _TEIL = min(_gt, key=_gt.get)
+ber['snare_raster'] = dict(teil={2: 'gerade', 3: 'triole'}.get(_TEIL, 'aus'), gestrafft=0)
+_FERTIG = []
+for _ii, i in enumerate(info):
+    an = _AN[_ii]
+    # 5. Dez 2026 (Inhaber, Mama Afrika Teil 2: „Rim stellenweise nicht im Takt“): liegt der Schlag 20–80 ms neben einem
+    # Snare-Schlag der KI, kommt er genau auf die KI-Zeit. Gemessen: die KI trifft das Original auf ±10 ms; daneben lagen
+    # leise Schläge, bei denen die Snare-Teilspur kaum Signal hat (bis 60 ms zu früh an Vorgeräusch/vorigen Schlag gelegt).
+    if KI is not None and len(KI['snare']):
+        _k = int(KI['snare'][int(np.argmin(np.abs(KI['snare'] - an)))])
+        # nur, wenn dort nicht schon ein anderer Schlag liegt (sonst zwei Schläge übereinander, z. B. Rim + Snare)
+        if .02 * SR < abs(_k - an) <= .08 * SR and not any(abs(_AN[j] - _k) <= .015 * SR for j in range(len(info)) if j != _ii):
+            an = _k; _AN[_ii] = an; ber['snare_an_ki'] += 1
+    if _TEIL and not i['kick']:
+        _g = _raster(an, _TEIL)
+        if _g is not None and .006 * SR < abs(an - _g) <= .025 * SR:
+            an = int(round(_g + np.clip(.3 * (an - _g), -.004 * SR, .004 * SR))); ber['snare_raster']['gestrafft'] += 1
+    _FERTIG.append(int(an))
+# 5. Dez 2026 (Test Mama Afrika Teil 2): (1) Rim/Snare bis 30 ms neben einer Kick kommt genau auf die Kick (sonst klingt es
+# wie ein Doppelschlag – wie „Snare auf Kick“ in Schlag für Schlag); (2) zwei Rim/Snare-Schläge in 30 ms sind EIN Schlag –
+# der lautere bleibt (z. B. 0:24,00 Snare + 0:24,02 leiser Rim = Flam, den das Original nicht hat).
+ber['snare_auf_kick'] = 0; ber['snare_doppel_weg'] = 0
+for _ii in range(len(info)):
+    if len(kp):
+        _kk = int(kp[int(np.argmin(np.abs(kp - _FERTIG[_ii])))])
+        if 0 < abs(_kk - _FERTIG[_ii]) <= .03 * SR:
+            _FERTIG[_ii] = _kk; ber['snare_auf_kick'] += 1
+_WEG = set()
+for _ii in range(len(info)):
+    for _jj in range(_ii + 1, len(info)):
+        if _ii in _WEG or _jj in _WEG or abs(_FERTIG[_ii] - _FERTIG[_jj]) > .03 * SR:
+            continue
+        _WEG.add(_jj if info[_ii]['lv'] >= info[_jj]['lv'] else _ii); ber['snare_doppel_weg'] += 1
+for _ii, i in enumerate(info):
+    if _ii in _WEG:
+        continue
+    an = _FERTIG[_ii]
     if i['art'] == 'grund':
         legen('04_Rim' if rim_song else '02_Snare', GRUND, an, (-14.8 if rim_song else -2.0) + leben(i['lv'], gmed), None, 'snare', i['p'])
     elif i['art'] == 'hoch':
